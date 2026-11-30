@@ -26,6 +26,11 @@ class Settings(BaseSettings):
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 120
     REFRESH_TOKEN_EXPIRE_DAYS: int = 30
+    # Adds the Secure flag to the sqladmin session cookie (HTTPS-only). Enable in production.
+    SESSION_HTTPS_ONLY: bool = False
+
+    # Expose /docs, /redoc, /openapi.json. Disable in production.
+    ENABLE_API_DOCS: bool = True
 
     # Discord OAuth
     DISCORD_CLIENT_ID: str = ""

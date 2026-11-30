@@ -136,8 +136,9 @@ app = FastAPI(
     title="OJIK BMS API",
     description="Backend API for OJIK BMS - BMS rhythm game companion service",
     version="0.1.0",
-    docs_url="/docs",
-    redoc_url="/redoc",
+    docs_url="/docs" if settings.ENABLE_API_DOCS else None,
+    redoc_url="/redoc" if settings.ENABLE_API_DOCS else None,
+    openapi_url="/openapi.json" if settings.ENABLE_API_DOCS else None,
     lifespan=lifespan,
 )
 
@@ -158,7 +159,7 @@ app.add_middleware(
     secret_key=settings.SECRET_KEY,
     max_age=3600 * 8,
     same_site="lax",
-    https_only=False,  # Set to True when deploying with HTTPS
+    https_only=settings.SESSION_HTTPS_ONLY,
 )
 
 # ── Routers ─────────────────────────────────────────────────────────────────

@@ -1,6 +1,7 @@
 """Difficulty table endpoints: list, favorites, import, sync, fumen query."""
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -32,7 +33,9 @@ from app.services.level_display_preferences import (
     resolve_non_regular_hidden_levels,
     resolve_visible_table_ids,
 )
+from app.utils.url_safety import UnsafeUrlError, UrlResolutionError
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/tables", tags=["tables"])
 
 
@@ -107,15 +110,36 @@ class TableDetailRead(DifficultyTableRead):
     level_order: list[str] = []
 
 
+def normalize_import_url(raw: str) -> str:
+    """Return a user-pasted table URL with an explicit, lowercase http(s) scheme.
+
+    Users often paste ``example.com/table.html`` without a scheme; those default
+    to ``https://``. Any scheme other than http/https is rejected.
+    """
+    value = raw.strip()
+    if not value:
+        raise ValueError("URL must not be empty")
+    if value.startswith("//"):
+        value = "https:" + value
+    elif "://" not in value:
+        value = "https://" + value
+    scheme, rest = value.split("://", 1)
+    scheme = scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("URL must start with http:// or https://")
+    if not rest:
+        raise ValueError("URL must include a host")
+    return f"{scheme}://{rest}"
+
+
 class ImportTableRequest(BaseModel):
     url: str
 
     @field_validator("url")
     @classmethod
     def validate_url(cls, v: str) -> str:
-        if not v.startswith(("http://", "https://")):
-            raise ValueError("URL must start with http:// or https://")
-        return v.strip()
+        """Trim the URL, default a missing scheme to https, and allow only http(s)."""
+        return normalize_import_url(v)
 
 
 class FavoriteReorderRequest(BaseModel):
@@ -504,13 +528,25 @@ async def _find_existing_import_table(source_url: str, db: AsyncSession) -> Diff
 
 
 async def _fetch_import_table_data(url: str, fetch_table: Any) -> dict:
-    """Fetch and validate difficulty table data for user-driven imports."""
+    """Fetch and validate difficulty table data for user-driven imports.
+
+    Error details (status codes, exception text) are logged server-side only;
+    users get generic messages so the endpoint cannot be used to probe hosts.
+    """
     import httpx
 
+    access_failed = "URL 접근에 실패했습니다. 주소를 확인해주세요."
     try:
         table_data = await fetch_table(url)
+    except UnsafeUrlError as exc:
+        logger.warning("Blocked table import URL %s: %s", url, exc)
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="접근할 수 없는 주소입니다.",
+        )
     except ValueError as exc:
         detail = str(exc)
+        logger.info("Table import parse failure for %s: %s", url, detail)
         if "No <meta name='bmstable'>" in detail or "data_url" in detail or "not a JSON array" in detail:
             message = "난이도표 URL이 아닙니다."
         else:
@@ -519,20 +555,17 @@ async def _fetch_import_table_data(url: str, fetch_table: Any) -> dict:
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=message,
         )
-    except httpx.HTTPStatusError as exc:
+    except (httpx.HTTPError, UrlResolutionError) as exc:
+        logger.info("Table import fetch failure for %s: %r", url, exc)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"URL 접근에 실패했습니다. Error Code: {exc.response.status_code}",
+            detail=access_failed,
         )
-    except httpx.HTTPError as exc:
+    except Exception:
+        logger.exception("Unexpected table import failure for %s", url)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"URL 접근에 실패했습니다. Error Code: {exc}",
-        )
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Failed to fetch or parse table: {exc}",
+            detail="유효하지 않은 난이도표 링크입니다.",
         )
 
     if table_data is None:

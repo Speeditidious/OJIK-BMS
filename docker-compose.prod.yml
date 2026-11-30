@@ -11,6 +11,8 @@ x-api-base: &api-base
   environment:
     DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
     REDIS_URL: redis://redis:6379/0
+    SESSION_HTTPS_ONLY: "true"
+    ENABLE_API_DOCS: "false"
   restart: unless-stopped
   depends_on:
     postgres:

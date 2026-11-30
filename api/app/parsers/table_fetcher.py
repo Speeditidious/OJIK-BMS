@@ -26,6 +26,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 from app.utils.text_normalization import normalize_display_text
+from app.utils.url_safety import safe_get
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +185,9 @@ async def fetch_table(
     Raises:
         httpx.HTTPError: on network / HTTP errors.
         ValueError: if the page has no recognizable bmstable meta tag.
+        UnsafeUrlError: if any hop (page, header, data, or redirect) targets a
+            non-public address or a non-http(s) scheme.
+        UrlResolutionError: if a hostname cannot be resolved.
     """
     own_client = client is None
     if own_client:
@@ -192,7 +196,7 @@ async def fetch_table(
     try:
         req_headers: dict[str, str] = {"User-Agent": "OJIK-BMS-TableFetcher/1.0"}
 
-        resp = await client.get(url, headers=req_headers)
+        resp = await safe_get(client, url, headers=req_headers)
         resp.raise_for_status()
         page_url = str(resp.url)
 
@@ -221,7 +225,7 @@ async def fetch_table(
             if not parser.bmstable_url:
                 raise ValueError(f"No <meta name='bmstable'> found at {url}")
             header_url = _make_absolute(parser.bmstable_url, page_url)
-            header_resp = await client.get(header_url, headers={"User-Agent": req_headers["User-Agent"]})
+            header_resp = await safe_get(client, header_url, headers=req_headers)
             header_resp.raise_for_status()
             header_base_url = str(header_resp.url)
             header = _safe_json(header_resp, f"header {header_url}")
@@ -231,7 +235,7 @@ async def fetch_table(
             raise ValueError(f"header.json at {header_url} has no data_url field")
 
         data_url = _make_absolute(data_url_raw, header_base_url)
-        data_resp = await client.get(data_url, headers={"User-Agent": req_headers["User-Agent"]})
+        data_resp = await safe_get(client, data_url, headers=req_headers)
         data_resp.raise_for_status()
 
         raw_songs: list[dict] = _safe_json(data_resp, f"data {data_url}")
