@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from app.utils.client_types import judgment_family
+
 RANK_THRESHOLDS: tuple[tuple[str, int], ...] = (
     ("MAX", 18),
     ("MAX-", 17),
@@ -49,7 +51,7 @@ def notes_from_judgments(client_type: str | None, judgments: dict[str, Any] | No
         return None
     if client_type == "lr2":
         keys = ("perfect", "great", "good", "bad", "poor")
-    elif client_type == "beatoraja":
+    elif judgment_family(client_type) == "beatoraja":
         keys = ("epg", "lpg", "egr", "lgr", "egd", "lgd", "ebd", "lbd", "epr", "lpr", "ems", "lms")
     else:
         return None

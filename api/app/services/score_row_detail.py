@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from app.utils.client_types import is_bmz, judgment_family
+
 _DATA_DIR = Path(__file__).parent.parent / "data"
 _SEED_MAP_PATH = _DATA_DIR / "lr2_random_seed_map.json"
 
@@ -106,7 +108,7 @@ def normalize_judgments(client_type: str, judgments: dict | None) -> dict | None
             "slow_total_excluding_pgreat": None,
         }
 
-    if client_type == "beatoraja":
+    if judgment_family(client_type) == "beatoraja":
         # Validate that at least one expected key exists
         if not any(k in judgments for k in _ALL_BEA_KEYS):
             return None
@@ -231,17 +233,27 @@ _BEA_SP_KEYMODES = {5, 7}
 _BEA_DP_KEYMODES = {10, 14}
 
 
+_BMZ_ARRANGEMENT_LABELS = {
+    "Normal": "NORMAL", "Mirror": "MIRROR", "Random": "RANDOM",
+    "RRandom": "R-RANDOM", "SRandom": "S-RANDOM", "Spiral": "SPIRAL",
+    "HRandom": "H-RANDOM", "AllScratch": "ALL-SCRATCH", "RandomEx": "RANDOM-EX",
+    "SRandomEx": "S-RANDOM-EX", "FRandom": "FRANDOM", "MFRandom": "MFRANDOM",
+}
+
+
 def course_option_label(client_type: str, options: dict | None) -> str | None:
     """Return the aggregate option label stored for a course score."""
     if options is None:
         return None
+    if is_bmz(client_type):
+        return _BMZ_ARRANGEMENT_LABELS.get(options.get("arrange"), options.get("arrange"))
     if client_type == "lr2":
         op_best = options.get("op_best")
         if not isinstance(op_best, int):
             return None
         option = op_best // 10
         return _LR2_OPTION_LABELS.get(option, f"UNKNOWN({option})")
-    if client_type == "beatoraja":
+    if judgment_family(client_type) == "beatoraja":
         option_raw = options.get("option")
         if not isinstance(option_raw, int):
             return None
@@ -331,7 +343,7 @@ def match_course_from_hash(courses: list[Any], course_hash: str, client_type: st
             joined = "".join(value for value in (course.md5_list or []) if value)
             if joined and course_hash.endswith(joined):
                 return course
-        elif client_type == "beatoraja":
+        elif judgment_family(client_type) == "beatoraja":
             sha256_list = list(course.sha256_list or [])
             if sha256_list and all(sha256_list) and course_hash == "".join(sha256_list):
                 return course
@@ -437,6 +449,28 @@ def decode_arrangement(
     if options is None:
         return _make_unavailable("UNKNOWN", "score_metadata_missing")
 
+    if is_bmz(client_type):
+        label = _BMZ_ARRANGEMENT_LABELS.get(options.get("arrange"), options.get("arrange") or "UNKNOWN")
+        second_label = _BMZ_ARRANGEMENT_LABELS.get(options.get("arrange_2p"), options.get("arrange_2p") or "NORMAL")
+        enum_by_name = {name: value for value, name in _BEA_SP_OPTION_LABELS.items()}
+        first = enum_by_name.get(label)
+        second = enum_by_name.get(second_label)
+        if first is None or second is None:
+            return _make_unavailable(label, "static_map_unsupported")
+        double_option = options.get("applied_double_option") or options.get("double_option")
+        if double_option in ("Battle", "BattleAutoScratch"):
+            return _make_unavailable(label, "assist_option_unsupported")
+        # NORMAL/MIRROR are deterministic for both imported and native BMZ records.
+        # Only seeded arrangements depend on the BMZ seed encoding.
+        static_sides = first in (0, 1) and (keymode not in _BEA_DP_KEYMODES or second in (0, 1))
+        if not static_sides and options.get("seed_scheme") != "beatoraja_24bit_v1":
+            return _make_unavailable(label, "score_metadata_missing")
+        packed = first
+        if keymode in _BEA_DP_KEYMODES:
+            packed |= second << 8
+            packed |= (1 if double_option == "Flip" else 0) << 16
+        return decode_arrangement("beatoraja", {"option": packed, "seed": options.get("random_seed")}, keymode)
+
     if client_type == "lr2":
         op_best = options.get("op_best")
         if op_best is None:
@@ -476,7 +510,7 @@ def decode_arrangement(
             "unavailable_reason": None,
         }
 
-    if client_type == "beatoraja":
+    if judgment_family(client_type) == "beatoraja":
         option_raw = options.get("option")
         if option_raw is None:
             return _make_unavailable("UNKNOWN", "score_metadata_missing")

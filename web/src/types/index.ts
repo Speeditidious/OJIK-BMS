@@ -23,7 +23,7 @@ export interface TokenResponse {
 
 // ── Score types ───────────────────────────────────────────────────────────────
 
-export type ClientType = "lr2" | "beatoraja" | "qwilight";
+export type ClientType = "lr2" | "beatoraja" | "bmz_lr2oraja" | "bmz_beatoraja" | "bmz_lr2oraja_dx" | "qwilight";
 
 export interface UserScore {
   id: string;

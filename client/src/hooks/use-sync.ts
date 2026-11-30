@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import i18next from "i18next";
 
+import { classifySyncStartError, shortUuid } from "../lib/bmz-profile";
 import { fromEvent, makeEntry } from "../lib/log-format";
 import { formatNumber } from "../lib/format";
 import { subscribe } from "../lib/tauri-events";
@@ -20,6 +21,7 @@ interface ProgressMap {
   global?: SyncProgressEvent;
   lr2?: SyncProgressEvent;
   beatoraja?: SyncProgressEvent;
+  bmz?: SyncProgressEvent;
 }
 
 // Use the i18next singleton (non-hook API) for log messages in this hook.
@@ -149,10 +151,25 @@ export function useSyncStore() {
         return handle;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        setErrorMessage(msg);
+        const classified = classifySyncStartError(msg);
+        if (classified.kind === "profileChanged") {
+          // Not a failure: the preflight is waiting for the user's confirmation.
+          pushLog(
+            makeEntry({
+              level: "warn",
+              message: t("client.sync.logs.bmzProfileChanged", {
+                old: shortUuid(classified.oldUuid),
+                new: shortUuid(classified.newUuid),
+              }),
+            }),
+          );
+          throw err;
+        }
+        const display = classified.kind === "bmzPathMissing" ? t("client.sync.errors.bmzPathMissing") : msg;
+        setErrorMessage(display);
         setState("error");
-        pushLog(makeEntry({ level: "error", message: msg }));
-        throw err;
+        pushLog(makeEntry({ level: "error", message: display }));
+        throw display === msg && err instanceof Error ? err : new Error(display);
       }
     },
     [pushLog],

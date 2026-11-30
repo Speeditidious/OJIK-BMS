@@ -36,6 +36,8 @@ import { useTranslation } from "react-i18next";
 import { AvatarImage } from "@/components/common/AvatarImage";
 import { localeFromLanguage } from "@/lib/i18n/locale";
 import { useAuth } from "@/hooks/use-auth";
+import { usePlaySummary } from "@/hooks/use-analysis";
+import { shouldShowBmz } from "@/lib/client-types";
 import { useAuthStore } from "@/stores/auth";
 import { api, clearTokens, apiFetch } from "@/lib/api";
 import { resolveAvatarUrl } from "@/lib/avatar";
@@ -258,6 +260,8 @@ function ClearVisibilityCard() {
   const { prefs } = useClearTypeVisibility();
   const { mutate: updatePrefs } = useUpdateClearTypeVisibility();
   const [selectedClient, setSelectedClient] = useState<ClientVisibilityKey>("all");
+  const { data: summary } = usePlaySummary("all");
+  const showBmz = shouldShowBmz(summary);
 
   const isGlobalActive = prefs.mode === "global";
   const isPerClientActive = prefs.mode === "per_client";
@@ -383,6 +387,7 @@ function ClearVisibilityCard() {
                 <option value="all">{t("settings.display.clientAll")}</option>
                 <option value="lr2">LR2</option>
                 <option value="beatoraja">Beatoraja</option>
+                {showBmz && <option value="bmz">{t("settings.display.clientBmz")}</option>}
               </select>
             </div>
 

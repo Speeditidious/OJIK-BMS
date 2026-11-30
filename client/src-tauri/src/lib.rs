@@ -58,6 +58,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             commands::config::get_config,
+            commands::config::detect_bmz_paths,
             commands::config::save_config,
             commands::config::import_legacy_config,
             commands::config::pick_file,

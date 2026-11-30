@@ -8,6 +8,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from sqladmin import ModelView, action
+from sqladmin.filters import StaticValuesFilter
 from sqladmin.forms import Select2TagsField
 from sqlalchemy import delete, func, null, select, text, tuple_, update
 from sqlalchemy.orm import selectinload
@@ -859,6 +860,7 @@ class FumenPopularityWindowAdmin(ModelView, model=FumenPopularityWindow):
 
 
 class UserScoreAdmin(ModelView, model=UserScore):
+    column_filters = [StaticValuesFilter(UserScore.client_type, [("lr2", "LR2"), ("beatoraja", "Beatoraja"), ("bmz_beatoraja", "BMZ (Beatoraja)"), ("bmz_lr2oraja", "BMZ (LR2oraja)"), ("bmz_lr2oraja_dx", "BMZ (LR2orajaDX)")])]
     name = "User Score"
     name_plural = "User Scores"
     icon = "fa-solid fa-star"
@@ -959,6 +961,7 @@ class UserGoalAdmin(ModelView, model=UserGoal):
 
 
 class UserPlayerStatsAdmin(ModelView, model=UserPlayerStats):
+    column_filters = [StaticValuesFilter(UserPlayerStats.client_type, [("lr2", "LR2"), ("beatoraja", "Beatoraja"), ("bmz", "BMZ")])]
     name = "Player Stats"
     name_plural = "Player Stats"
     icon = "fa-solid fa-chart-bar"

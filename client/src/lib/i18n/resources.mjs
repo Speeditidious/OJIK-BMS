@@ -35,7 +35,7 @@ export const resources = {
           welcome: {
             eyebrow: "OJIKBMS 클라이언트 설정 안내",
             title: "첫 동기화를 위한 설정을 안내합니다.",
-            body: "이번 세션에서 Discord 로그인, LR2/beatoraja 로컬 DB 경로 설정, 첫 동기화까지 진행할 예정입니다. 언제든 “건너뛰기” 눌러서 나중에 설정해도 괜찮습니다.",
+            body: "이번 세션에서 Discord 로그인, LR2/beatoraja/BMZ 로컬 DB 경로 설정, 첫 동기화까지 진행할 예정입니다. 언제든 “건너뛰기” 눌러서 나중에 설정해도 괜찮습니다.",
             start: "시작하기",
           },
           language: {
@@ -60,10 +60,15 @@ export const resources = {
             title: "beatoraja를 사용하지 않으신다면 \"건너뛰기\"를 눌러주세요.",
             body: "beatoraja 플레이 기록 DB 폴더와 songdata.db, songinfo.db 경로를 설정하세요. 플레이 기록 DB 폴더는 필수이며, songdata.db 또는 songinfo.db를 설정하지 않으면 일부 차분 정보 보강이 제한될 수 있습니다.",
           },
+          bmz: {
+            eyebrow: "4단계 · BMZ 경로",
+            title: "BMZ를 사용하지 않으신다면 \"건너뛰기\"를 눌러주세요.",
+            body: "BMZ 데이터 폴더의 score.db와 library.db 파일을 설정하세요.",
+          },
           ready: {
             eyebrow: "설정 완료",
             title: "대시보드로 이동해 첫 동기화를 시작하세요",
-            body: "대시보드에서 \"전체 동기화\" 버튼을 누르면 바로 진행됩니다. 이후 새로운 차분이 추가되지 않았으면 플레이 데이터만 보내기 위해 \"빠른 동기화\" 버튼을 누르시는 것을 추천드립니다.",
+            body: "대시보드에서 \"전체 동기화\" 버튼을 누르면 바로 진행됩니다. LR2, beatoraja, BMZ 중 설정한 곳이 모두 함께 동기화되며, 동기화할 구동기는 직접 고를 수도 있어요. 이후 새로운 차분이 추가되지 않았으면 플레이 데이터만 보내기 위해 \"빠른 동기화\" 버튼을 누르시는 것을 추천드립니다.",
             finish: "대시보드로 이동",
           },
         },
@@ -145,6 +150,17 @@ export const resources = {
               label: "songinfo.db",
               hint: "beatoraja 최상위 폴더에 있는 songinfo.db 파일을 업로드 해주세요.",
             },
+            bmzScore: {
+              label: "score.db",
+              hint: "BMZ 데이터 폴더의 profiles/<프로필>/score.db 파일을 업로드 해주세요. 일반적으로 profiles/default 폴더입니다.",
+            },
+            bmzLibrary: {
+              label: "library.db",
+              hint: "BMZ 데이터 폴더의 library.db 파일을 업로드 해주세요.",
+            },
+          },
+          bmz: {
+            firstSyncNote: "BMZ 데이터 폴더 찾기: 게임에서 F1 → 일반 → 디렉토리 열기 → data_dir 버튼을 누르면 열립니다.",
           },
           status: {
             missing: "경로 누락",
@@ -180,6 +196,8 @@ export const resources = {
             fullHint: "마지막 동기화 이후 새 차분이나 곡을 추가했다면 사용하세요. 곡 정보까지 함께 전송합니다.",
             fullHintLabel: "전체 동기화 안내",
             enginePending: "동기화 엔진은 곧 연결됩니다",
+            sourceAria: "동기화할 구동기",
+            sourceAll: "전체",
           },
           progress: {
             stages: {
@@ -205,8 +223,25 @@ export const resources = {
             errors: "오류",
             moreErrors: "외 {{count}}건 더 있음",
             viewInLogs: "로그에서 보기",
+            perClientAria: "구동기별 결과",
+            perClient: "{{client}} · 등록 {{inserted}} · 갱신 {{improved}}",
             siteHint: "사이트에서 동기화된 플레이 데이터를 확인할 수 있습니다.",
             openSite: "사이트에서 결과 확인",
+          },
+          errors: {
+            bmzPathMissing: "BMZ score.db 경로가 설정되지 않았습니다. 경로를 설정한 뒤 다시 시도해 주세요.",
+          },
+          bmzProfile: {
+            title: "다른 BMZ 프로필이 감지되었어요",
+            body: "지난번 동기화한 프로필과 지금 선택된 score.db의 프로필이 다릅니다. 아직 아무것도 업로드하지 않았습니다.",
+            oldLabel: "이전 프로필",
+            newLabel: "새 프로필",
+            noteKept: "사이트에 이미 올라간 기록은 삭제되지 않습니다.",
+            noteStats: "BMZ 플레이 통계는 새 프로필 기준으로 이어지며, 누적값이 줄어 보일 수 있습니다.",
+            noteWrongPath: "예상하지 못한 변경이라면 취소하고 score.db 경로를 확인하세요.",
+            confirm: "이 프로필로 동기화",
+            cancel: "취소",
+            cancelled: "동기화를 취소했어요. 경로를 확인한 뒤 다시 시도하세요.",
           },
           logs: {
             start: "동기화를 시작합니다 ({{filter}}{{fullSuffix}}).",
@@ -215,6 +250,7 @@ export const resources = {
             complete: "동기화 완료 — 등록된 기록 {{inserted}}건, 수정된 기록 {{updated}}건",
             cancelled: "동기화가 취소되었습니다.",
             cancelFailed: "취소 요청 실패: {{message}}",
+            bmzProfileChanged: "BMZ 프로필 변경 감지 ({{old}} → {{new}}) — 확인을 기다리는 중",
           },
         },
         logs: {
@@ -356,7 +392,7 @@ export const resources = {
           welcome: {
             eyebrow: "OJIKBMS Client Setup",
             title: "Let's set up your first sync.",
-            body: "This guide walks through Discord login, LR2/beatoraja local DB paths, and your first sync. You can press Skip anytime and finish setup later.",
+            body: "This guide walks through Discord login, LR2/beatoraja/BMZ local DB paths, and your first sync. You can press Skip anytime and finish setup later.",
             start: "Start",
           },
           language: {
@@ -381,10 +417,15 @@ export const resources = {
             title: "If you do not use beatoraja, press Skip.",
             body: "Set your beatoraja play record DB folder plus songdata.db and songinfo.db paths. The play record DB folder is required. Without songdata.db or songinfo.db, some chart metadata may not be enriched.",
           },
+          bmz: {
+            eyebrow: "Step 4 · BMZ path",
+            title: "Not using BMZ? Press \"Skip\".",
+            body: "Set the score.db and library.db files from your BMZ data folder.",
+          },
           ready: {
             eyebrow: "Setup Complete",
             title: "Go to the dashboard and start your first sync",
-            body: "Press Full Sync on the dashboard to begin. After that, Quick Sync is recommended when you have not added new charts and only need to send play data.",
+            body: "Press Full Sync on the dashboard to begin. Every source you set up (LR2, beatoraja, BMZ) is synced together, or you can pick which one to sync. After that, Quick Sync is recommended when you have not added new charts and only need to send play data.",
             finish: "Go to Dashboard",
           },
         },
@@ -466,6 +507,17 @@ export const resources = {
               label: "songinfo.db",
               hint: "Upload the songinfo.db file in the beatoraja root folder.",
             },
+            bmzScore: {
+              label: "score.db",
+              hint: "Upload the profiles/<profile>/score.db file in your BMZ data folder. Usually the profiles/default folder.",
+            },
+            bmzLibrary: {
+              label: "library.db",
+              hint: "Upload the library.db file in your BMZ data folder.",
+            },
+          },
+          bmz: {
+            firstSyncNote: "Finding the BMZ data folder: in the game, press F1 → General → Open Directory → data_dir.",
           },
           status: {
             missing: "Path missing",
@@ -501,6 +553,8 @@ export const resources = {
             fullHint: "Use this if you've added new charts or songs since your last sync — it also uploads chart info.",
             fullHintLabel: "About Full Sync",
             enginePending: "Sync engine connecting soon",
+            sourceAria: "Sources to sync",
+            sourceAll: "All",
           },
           progress: {
             stages: {
@@ -526,8 +580,25 @@ export const resources = {
             errors: "Errors",
             moreErrors: "...and {{count}} more",
             viewInLogs: "View in logs",
+            perClientAria: "Results per client",
+            perClient: "{{client}} · new {{inserted}} · improved {{improved}}",
             siteHint: "You can view synced play data on the site.",
             openSite: "View results on site",
+          },
+          errors: {
+            bmzPathMissing: "The BMZ score.db path is not set. Set the path and try again.",
+          },
+          bmzProfile: {
+            title: "A different BMZ profile was detected",
+            body: "The selected score.db belongs to a different profile than last time. Nothing has been uploaded yet.",
+            oldLabel: "Previous profile",
+            newLabel: "New profile",
+            noteKept: "Records already on the site are kept.",
+            noteStats: "BMZ play stats continue from the new profile; totals may look lower.",
+            noteWrongPath: "If you didn't expect this, cancel and check the score.db path.",
+            confirm: "Sync this profile",
+            cancel: "Cancel",
+            cancelled: "Sync cancelled. Check the path and try again.",
           },
           logs: {
             start: "Sync started ({{filter}}{{fullSuffix}}).",
@@ -536,6 +607,7 @@ export const resources = {
             complete: "Sync complete — {{inserted}} new record(s), {{updated}} updated record(s)",
             cancelled: "Sync cancelled.",
             cancelFailed: "Cancel request failed: {{message}}",
+            bmzProfileChanged: "BMZ profile change detected ({{old}} → {{new}}) — waiting for confirmation",
           },
         },
         logs: {
@@ -677,7 +749,7 @@ export const resources = {
           welcome: {
             eyebrow: "OJIKBMSクライアント設定",
             title: "初回同期の設定を案内します。",
-            body: "このガイドではDiscordログイン、LR2/beatorajaのローカルDBパス設定、初回同期まで進みます。いつでもスキップして後で設定できます。",
+            body: "このガイドではDiscordログイン、LR2/beatoraja/BMZのローカルDBパス設定、初回同期まで進みます。いつでもスキップして後で設定できます。",
             start: "開始",
           },
           language: {
@@ -702,10 +774,15 @@ export const resources = {
             title: "beatorajaを使用しない場合は「スキップ」を押してください。",
             body: "beatorajaのプレイ記録DBフォルダ、songdata.db、songinfo.dbのパスを設定してください。プレイ記録DBフォルダは必須です。songdata.dbまたはsonginfo.dbがない場合、一部の差分情報の補完が制限されます。",
           },
+          bmz: {
+            eyebrow: "ステップ4・BMZパス",
+            title: "BMZを使わない場合は「スキップ」を押してください。",
+            body: "BMZデータフォルダの score.db と library.db を設定してください。",
+          },
           ready: {
             eyebrow: "設定完了",
             title: "ダッシュボードで初回同期を開始してください",
-            body: "ダッシュボードで「全体同期」を押すと開始できます。その後、新しい差分を追加していない場合はプレイデータだけを送る「クイック同期」がおすすめです。",
+            body: "ダッシュボードで「全体同期」を押すと開始できます。設定したLR2・beatoraja・BMZはまとめて同期され、同期する本体を選ぶこともできます。その後、新しい差分を追加していない場合はプレイデータだけを送る「クイック同期」がおすすめです。",
             finish: "ダッシュボードへ",
           },
         },
@@ -787,6 +864,17 @@ export const resources = {
               label: "songinfo.db",
               hint: "beatorajaのルートフォルダにあるsonginfo.dbをアップロードしてください。",
             },
+            bmzScore: {
+              label: "score.db",
+              hint: "BMZデータフォルダのprofiles/<プロフィール>/score.dbファイルをアップロードしてください。通常はprofiles/defaultフォルダです。",
+            },
+            bmzLibrary: {
+              label: "library.db",
+              hint: "BMZデータフォルダのlibrary.dbファイルをアップロードしてください。",
+            },
+          },
+          bmz: {
+            firstSyncNote: "BMZデータフォルダの探し方：ゲーム内で F1 → 一般 → ディレクトリを開く → data_dir ボタンを押すと開きます。",
           },
           status: {
             missing: "パス未設定",
@@ -822,6 +910,8 @@ export const resources = {
             fullHint: "前回の同期以降に新しい譜面や曲を追加した場合はこちらを。曲情報も一緒に送信します。",
             fullHintLabel: "全体同期について",
             enginePending: "同期エンジンは間もなく接続されます",
+            sourceAria: "同期する本体",
+            sourceAll: "すべて",
           },
           progress: {
             stages: {
@@ -847,8 +937,25 @@ export const resources = {
             errors: "エラー",
             moreErrors: "...他{{count}}件",
             viewInLogs: "ログで見る",
+            perClientAria: "本体別の結果",
+            perClient: "{{client}}・登録 {{inserted}}・更新 {{improved}}",
             siteHint: "サイトで同期されたプレイデータを確認できます。",
             openSite: "サイトで結果を確認",
+          },
+          errors: {
+            bmzPathMissing: "BMZの score.db パスが設定されていません。パスを設定してから再試行してください。",
+          },
+          bmzProfile: {
+            title: "別のBMZプロフィールが検出されました",
+            body: "選択中の score.db は前回同期したプロフィールと異なります。まだ何もアップロードしていません。",
+            oldLabel: "以前のプロフィール",
+            newLabel: "新しいプロフィール",
+            noteKept: "サイトに送信済みの記録は削除されません。",
+            noteStats: "BMZのプレイ統計は新しいプロフィール基準で続き、累計が減って見えることがあります。",
+            noteWrongPath: "心当たりがない場合はキャンセルして score.db のパスを確認してください。",
+            confirm: "このプロフィールで同期",
+            cancel: "キャンセル",
+            cancelled: "同期をキャンセルしました。パスを確認して再試行してください。",
           },
           logs: {
             start: "同期を開始します ({{filter}}{{fullSuffix}})。",
@@ -857,6 +964,7 @@ export const resources = {
             complete: "同期完了 — 新規記録{{inserted}}件、更新記録{{updated}}件",
             cancelled: "同期がキャンセルされました。",
             cancelFailed: "キャンセルリクエスト失敗: {{message}}",
+            bmzProfileChanged: "BMZプロフィール変更を検出 ({{old}} → {{new}}) — 確認待ち",
           },
         },
         logs: {

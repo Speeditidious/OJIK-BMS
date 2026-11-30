@@ -12,6 +12,8 @@ export function useConfigStore() {
   const [saveState, setSaveState] = useState<SaveState>("idle");
   const [error, setError] = useState<string | null>(null);
   const initialLoadDone = useRef(false);
+  // Set when state was just replaced from disk; the next auto-save cycle is skipped.
+  const skipNextSave = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -37,6 +39,10 @@ export function useConfigStore() {
     if (loadState !== "ready" || !config) return;
     if (!initialLoadDone.current) {
       initialLoadDone.current = true;
+      return;
+    }
+    if (skipNextSave.current) {
+      skipNextSave.current = false;
       return;
     }
     setSaveState("saving");
@@ -72,5 +78,17 @@ export function useConfigStore() {
     return next;
   }, []);
 
-  return { config, loadState, saveState, error, update, importLegacy };
+  // Pull values persisted by Rust (BMZ profile UUID / checkpoints) without echoing a stale save back.
+  const reload = useCallback(async () => {
+    try {
+      const next = await getConfig();
+      skipNextSave.current = true;
+      setConfig(next);
+    } catch (err) {
+      skipNextSave.current = false;
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  return { config, loadState, saveState, error, update, importLegacy, reload };
 }

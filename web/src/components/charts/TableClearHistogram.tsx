@@ -24,6 +24,7 @@ import {
 import { useChartWidth } from "@/hooks/use-chart-size";
 import { Tooltip as UITooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { formatTableLevelForDisplay, formatTableLevelWithSymbolForDisplay } from "@/lib/table-level-display";
+import { judgmentFamily } from "@/lib/client-types";
 
 // All internal clear types. Bars are declared highest → lowest so the
 // highest tier (MAX/PERFECT/FC) renders on the left in stacked bars.
@@ -234,9 +235,9 @@ export function TableClearHistogram({ levels, clientType, tableSymbol, onSelect,
 
   const labelMap = useMemo(
     () =>
-      clientType === "lr2"
+      judgmentFamily(clientType) === "lr2"
         ? LR2_CLEAR_TYPE_LABELS
-        : clientType === "beatoraja"
+        : judgmentFamily(clientType) === "beatoraja"
         ? BEATORAJA_CLEAR_TYPE_LABELS
         : CLEAR_TYPE_LABELS,
     [clientType]
@@ -471,16 +472,16 @@ interface ClearTypeLegendProps {
 export function ClearTypeLegend({ clientType, className, hiddenClearTypes, legendAction = { kind: "settings_link" }, clearTypeTotals }: ClearTypeLegendProps) {
   const { t } = useTranslation();
   const labelMap =
-    clientType === "lr2"
+    judgmentFamily(clientType) === "lr2"
       ? LR2_CLEAR_TYPE_LABELS
-      : clientType === "beatoraja"
+      : judgmentFamily(clientType) === "beatoraja"
       ? BEATORAJA_CLEAR_TYPE_LABELS
       : CLEAR_TYPE_LABELS;
 
   const baseItems =
-    clientType === "lr2"
+    judgmentFamily(clientType) === "lr2"
       ? LR2_ITEMS
-      : clientType === "beatoraja"
+      : judgmentFamily(clientType) === "beatoraja"
       ? BEATORAJA_ITEMS
       : COMBINED_ITEMS;
 

@@ -52,11 +52,12 @@ function JudgmentSection({ record, showLabel = true }: { record: RowDetailRecord
   const detail = record.judgment_detail;
   if (!detail) return null;
   const isLr2 = record.client_type === "lr2";
-  const isBeatoraja = record.client_type === "beatoraja";
+  // BMZ rules share the Beatoraja 12-key judgment encoding, so Fast/Slow is shown for them too.
+  const hasFastSlow = judgmentFamily(record.client_type) === "beatoraja";
 
   const fast = detail.fast_total_excluding_pgreat;
   const slow = detail.slow_total_excluding_pgreat;
-  const showTotals = isBeatoraja && (fast !== null || slow !== null);
+  const showTotals = hasFastSlow && (fast !== null || slow !== null);
 
   // LR2 does not have a Miss judgment
   const visibleJudgments = isLr2
@@ -83,7 +84,7 @@ function JudgmentSection({ record, showLabel = true }: { record: RowDetailRecord
                   <td className="pr-3 tabular-nums text-right text-foreground font-medium">
                     {jg.count.toLocaleString()}
                   </td>
-                  {isBeatoraja && (
+                  {hasFastSlow && (
                     <>
                       <td className="pr-1.5 tabular-nums text-right text-blue-400/80 text-caption">
                         {jg.fast !== null ? `F ${jg.fast}` : ""}
@@ -254,6 +255,8 @@ function ClientSection({ record }: { record: RowDetailRecord }) {
       ? t("fumenRowDetail.clientLabel.lr2")
       : record.client_type === "beatoraja"
       ? t("fumenRowDetail.clientLabel.beatoraja")
+      : isBmzClient(record.client_type)
+      ? t(`fumenRowDetail.clientLabel.${record.client_type}`, { defaultValue: clientDisplayLabel(record.client_type) })
       : record.client_type.toUpperCase();
 
   return (
@@ -261,12 +264,12 @@ function ClientSection({ record }: { record: RowDetailRecord }) {
       className={cn(
         "h-full justify-items-center",
         record.long_note_mode
-          ? "grid grid-rows-2 items-start"
+          ? "grid grid-rows-2 items-start gap-y-3"
           : "flex flex-col items-center",
       )}
     >
       <DetailInfoBlock label={t("fumenRowDetail.client")}>
-        <span className="text-label font-semibold text-foreground">{label}</span>
+        <span className="text-label font-semibold text-foreground whitespace-nowrap">{label}</span>
       </DetailInfoBlock>
       {record.long_note_mode && (
         <DetailInfoBlock label={t("fumenRowDetail.longNoteMode")}>
@@ -402,16 +405,23 @@ function CourseRecordCard({ record }: { record: CourseRowDetailRecord }) {
       ? t("fumenRowDetail.clientLabel.lr2")
       : record.client_type === "beatoraja"
       ? t("fumenRowDetail.clientLabel.beatoraja")
+      : isBmzClient(record.client_type)
+      ? t(`fumenRowDetail.clientLabel.${record.client_type}`, { defaultValue: clientDisplayLabel(record.client_type) })
       : record.client_type.toUpperCase();
 
   return (
     <div className="py-3 px-4 flex flex-col gap-2 min-w-[140px] items-center justify-center flex-1 sm:flex-none">
       {/* Client badge */}
       <div>
-        <span className="text-caption font-semibold px-1.5 py-0.5 rounded bg-muted/60 text-muted-foreground">
+        <span className="text-caption font-semibold px-1.5 py-0.5 rounded bg-muted/60 text-muted-foreground whitespace-nowrap">
           {clientLabel}
         </span>
       </div>
+      {record.long_note_mode && (
+        <DetailInfoBlock label={t("fumenRowDetail.longNoteMode")}>
+          <span className="text-label font-semibold tracking-wide text-foreground">{record.long_note_mode}</span>
+        </DetailInfoBlock>
+      )}
       {/* Judgment table */}
       {record.judgment_detail && <JudgmentSection record={judgmentRecord} showLabel={false} />}
     </div>
@@ -473,6 +483,7 @@ export function CourseRowDetail({ courseHash, clientType, scoreId, userId, asOf 
 // ── Course stages section ─────────────────────────────────────────────────────
 
 import type { CourseStage } from "@/lib/score-row-detail-types";
+import { clientDisplayLabel, isBmzClient, judgmentFamily } from "@/lib/client-types";
 
 function CourseStagesSection({ stages, userId }: { stages: CourseStage[]; userId?: string | null }) {
   const { t } = useTranslation();

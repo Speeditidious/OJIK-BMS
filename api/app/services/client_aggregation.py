@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from app.services.clear_type_display import display_clear_type
 
 CLIENT_LABEL = {
+    "bmz": "BMZ", "bmz_beatoraja": "BMZ (Beatoraja)", "bmz_lr2oraja": "BMZ (LR2oraja)", "bmz_lr2oraja_dx": "BMZ (LR2orajaDX)",
     "lr2": "LR",
     "beatoraja": "BR",
 }
@@ -113,4 +114,10 @@ def aggregate_source_client(
             None,
         ),
     }
-    return ("MIX", {key: value for key, value in detail.items() if value is not None})
+    detail = {key: value for key, value in detail.items() if value is not None}
+    source_labels = winner_labels | set(detail.values())
+    if source_labels and all(
+        label == "BMZ" or label.startswith("BMZ (") for label in source_labels
+    ):
+        return ("BMZ", detail or None)
+    return ("MIX", detail)

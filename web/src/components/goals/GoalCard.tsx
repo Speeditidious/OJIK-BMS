@@ -26,10 +26,12 @@ import { formatTableLevelWithSymbolForDisplay } from "@/lib/table-level-display"
 import { sortTableLevelsCore } from "@/lib/table-level-sort-core.mjs";
 import { songHref } from "@/lib/song-href";
 import { cn } from "@/lib/utils";
+import { clientDisplayLabel, isBmzClient, judgmentFamily } from "@/lib/client-types";
 
 function clearLabel(clientType: string, clearType: number): string {
+  const family = judgmentFamily(clientType);
   const labels =
-    clientType === "lr2" ? LR2_CLEAR_TYPE_LABELS : clientType === "beatoraja" ? BEATORAJA_CLEAR_TYPE_LABELS : CLEAR_TYPE_LABELS;
+    family === "lr2" ? LR2_CLEAR_TYPE_LABELS : family === "beatoraja" ? BEATORAJA_CLEAR_TYPE_LABELS : CLEAR_TYPE_LABELS;
   return labels[clearType] ?? CLEAR_TYPE_LABELS[clearType] ?? String(clearType);
 }
 
@@ -120,8 +122,8 @@ export function GoalCard({ goal, compact = false, canDelete = true, dragHandle }
           )}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="rounded-full border border-border/60 bg-secondary/50 px-2 py-0.5 text-caption font-medium uppercase text-muted-foreground">
-            {goal.client_type}
+          <span className={cn("rounded-full border border-border/60 bg-secondary/50 px-2 py-0.5 text-caption font-medium text-muted-foreground", !isBmzClient(goal.client_type) && "uppercase")}>
+            {clientDisplayLabel(goal.client_type)}
           </span>
           {goal.target_clear_type != null && (
             <span className={cn("rounded-md px-2 py-0.5 text-caption font-semibold", clearTdClass(goal.target_clear_type))}>

@@ -11,14 +11,18 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { usePlaySummary, ClientTypeFilter } from "@/hooks/use-analysis";
+import { usePlaySummary, ClientTypeFilter, PlaySummary } from "@/hooks/use-analysis";
+import { BMZ_RULE_LABEL, BMZ_RULE_TYPES, isBmzRule, type BmzRuleType } from "@/lib/client-types";
 import { cn } from "@/lib/utils";
 
-const CLIENT_OPTIONS: { value: ClientTypeFilter }[] = [
+const CLIENT_OPTIONS: { value: "all" | "lr2" | "beatoraja" }[] = [
   { value: "all" },
   { value: "lr2" },
   { value: "beatoraja" },
 ];
+
+const PILL_BASE = "h-7 px-3 text-label rounded-full";
+const PILL_ACTIVE = "bg-primary/15 text-primary font-semibold";
 
 function StatCard({
   title,
@@ -63,33 +67,94 @@ interface StatsGridProps {
   clientType: ClientTypeFilter;
   onClientTypeChange: (ct: ClientTypeFilter) => void;
   userId?: string;
+  /** Whether the viewed user has BMZ data (BMZ pill is hidden otherwise). */
+  showBmz?: boolean;
+  /** Per-rule BMZ record counts from the "all" summary; empty rules are dimmed. */
+  bmzRuleCounts?: PlaySummary["bmz_rule_counts"];
+  /** Called when the BMZ driver pill is clicked (parent resolves the default rule). */
+  onBmzSelect?: () => void;
+  /** Called when a BMZ rule pill is clicked. */
+  onBmzRuleSelect?: (rule: BmzRuleType) => void;
 }
 
-export function StatsGrid({ clientType, onClientTypeChange, userId }: StatsGridProps) {
+/** Dashboard driver selector (all / LR2 / Beatoraja / BMZ) with the BMZ rule sub-row, plus the play stat cards. */
+export function StatsGrid({
+  clientType,
+  onClientTypeChange,
+  userId,
+  showBmz = false,
+  bmzRuleCounts,
+  onBmzSelect,
+  onBmzRuleSelect,
+}: StatsGridProps) {
   const { t } = useTranslation();
   const { data, isLoading, isError } = usePlaySummary(clientType, userId);
 
   return (
     <div className="mb-8">
       {/* Client type selector */}
-      <div className="flex items-center gap-1 mb-3">
+      <div
+        role="group"
+        aria-label={t("dashboard.stats.clientGroupAria")}
+        className="flex flex-wrap items-center gap-1 mb-3"
+      >
         {CLIENT_OPTIONS.map((opt) => (
           <Button
             key={opt.value}
             variant="ghost"
             size="sm"
-            className={cn(
-              "h-7 px-3 text-label rounded-full",
-              clientType === opt.value
-                ? "bg-primary/15 text-primary font-semibold"
-                : "text-muted-foreground"
-            )}
+            aria-pressed={clientType === opt.value}
+            className={cn(PILL_BASE, clientType === opt.value ? PILL_ACTIVE : "text-muted-foreground")}
             onClick={() => onClientTypeChange(opt.value)}
           >
             {opt.value === "all" ? t("dashboard.stats.allClients") : opt.value === "lr2" ? "LR2" : "Beatoraja"}
           </Button>
         ))}
+        {showBmz && (
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-pressed={isBmzRule(clientType)}
+            className={cn(PILL_BASE, isBmzRule(clientType) ? PILL_ACTIVE : "text-muted-foreground")}
+            onClick={() => onBmzSelect?.()}
+          >
+            BMZ
+          </Button>
+        )}
       </div>
+
+      {/* BMZ rule sub-selector */}
+      {showBmz && isBmzRule(clientType) && (
+        <div
+          role="group"
+          aria-label={t("dashboard.stats.bmzRuleGroupAria")}
+          className="flex flex-wrap items-center gap-1 mb-3 -mt-1 pl-3 ml-1 border-l border-border/60"
+        >
+          {BMZ_RULE_TYPES.map((rule) => {
+            const empty = (bmzRuleCounts?.[rule] ?? 0) <= 0;
+            return (
+              <Button
+                key={rule}
+                variant="ghost"
+                size="sm"
+                aria-pressed={clientType === rule}
+                title={empty ? t("dashboard.stats.bmzRuleNoRecords") : undefined}
+                className={cn(
+                  PILL_BASE,
+                  clientType === rule
+                    ? PILL_ACTIVE
+                    : empty
+                      ? "text-muted-foreground/60"
+                      : "text-muted-foreground",
+                )}
+                onClick={() => onBmzRuleSelect?.(rule)}
+              >
+                {BMZ_RULE_LABEL[rule]}
+              </Button>
+            );
+          })}
+        </div>
+      )}
 
       {/* Stat cards */}
       <TooltipProvider>

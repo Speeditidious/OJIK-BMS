@@ -216,6 +216,7 @@ export const resources = {
             client: {
               lr2: "LR2",
               beatoraja: "Beatoraja",
+              bmz: "BMZ",
             },
             window: "최근 한 달 서버에 동기화 된 기록",
             empty: "아직 동기화 기록이 없습니다",
@@ -723,11 +724,6 @@ export const resources = {
           add: "태그 추가",
           remove: "태그 삭제: {{tag}}",
         },
-        sourceClient: {
-          clear: "클리어: {{value}}",
-          score: "점수: {{value}}",
-          mixedRecord: "LR2 + Beatoraja 혼합 기록",
-        },
       },
       fumenRowDetail: {
         loading: "불러오는 중...",
@@ -753,6 +749,9 @@ export const resources = {
         clientLabel: {
           lr2: "LR2",
           beatoraja: "Beatoraja",
+          bmz_lr2oraja: "BMZ (LR2oraja)",
+          bmz_beatoraja: "BMZ (Beatoraja)",
+          bmz_lr2oraja_dx: "BMZ (LR2orajaDX)",
         },
       },
       dashboard: {
@@ -773,6 +772,10 @@ export const resources = {
           totalPlayTime: "총 플레이 시간",
           totalNotes: "총 격파한 노트 수",
           allClients: "통합",
+          bmzRuleGroupAria: "BMZ 룰 선택",
+          clientGroupAria: "구동기 선택",
+          bmzStatsRuleAgnostic: "플레이 수·플레이 시간·격파 노트 수는 룰 구분 없이 BMZ 전체 값입니다. 기록 표시는 선택한 룰 기준입니다.",
+          bmzRuleNoRecords: "이 룰의 기록이 없습니다",
           noValue: "없음",
           noPlayerStats: "동기화된 데이터에 플레이어 스탯 정보가 없어 집계할 수 없습니다.",
         },
@@ -1019,6 +1022,7 @@ export const resources = {
           courseActiveTooltip: "현재 서버에서 활성화 되어있는 코스입니다.",
           courseInactiveTooltip: "현재 서버에서 비활성화 되어있는 코스입니다. 지원하지 않는 조건이거나 새로운 버전이 나와서 비활성화 되어있을 가능성이 있습니다.",
           clientType: "구동기",
+          bmzGroup: "BMZ 룰",
           conditions: "목표 조건",
           save: "목표 저장",
           saveError: "목표를 저장하지 못했습니다.",
@@ -1160,6 +1164,7 @@ export const resources = {
           enablePerClientAria: "구동기별 모드 사용",
           client: "구동기",
           clientAll: "전체",
+          clientBmz: "BMZ",
         },
         preferences: {
           levelDisplayTitle: "레벨 표시 설정",
@@ -1445,6 +1450,7 @@ export const resources = {
             client: {
               lr2: "LR2",
               beatoraja: "Beatoraja",
+              bmz: "BMZ",
             },
             window: "Records synced to the server in the last month",
             empty: "No sync activity yet",
@@ -1952,11 +1958,6 @@ export const resources = {
           add: "Add tag",
           remove: "Remove tag: {{tag}}",
         },
-        sourceClient: {
-          clear: "Clear: {{value}}",
-          score: "Score: {{value}}",
-          mixedRecord: "Mixed LR2 + beatoraja record",
-        },
       },
       fumenRowDetail: {
         loading: "Loading...",
@@ -1982,6 +1983,9 @@ export const resources = {
         clientLabel: {
           lr2: "LR2",
           beatoraja: "Beatoraja",
+          bmz_lr2oraja: "BMZ (LR2oraja)",
+          bmz_beatoraja: "BMZ (Beatoraja)",
+          bmz_lr2oraja_dx: "BMZ (LR2orajaDX)",
         },
       },
       dashboard: {
@@ -2002,6 +2006,10 @@ export const resources = {
           totalPlayTime: "Total Play Time",
           totalNotes: "Total Notes Hit",
           allClients: "All",
+          bmzRuleGroupAria: "BMZ rule",
+          clientGroupAria: "Client",
+          bmzStatsRuleAgnostic: "Plays, play time and notes hit are BMZ totals across all rules. Records shown follow the selected rule.",
+          bmzRuleNoRecords: "No records for this rule",
           noValue: "None",
           noPlayerStats: "No player-stat data in the synced records, so this value cannot be calculated.",
         },
@@ -2248,6 +2256,7 @@ export const resources = {
           courseActiveTooltip: "This course is currently active on the server.",
           courseInactiveTooltip: "This course is currently inactive on the server. It may be unsupported by its conditions, or a newer version may have been released.",
           clientType: "Client",
+          bmzGroup: "BMZ rule",
           conditions: "Goal Conditions",
           save: "Save Goal",
           saveError: "Failed to save the goal.",
@@ -2389,6 +2398,7 @@ export const resources = {
           enablePerClientAria: "Enable per-client mode",
           client: "Client",
           clientAll: "All",
+          clientBmz: "BMZ",
         },
         preferences: {
           levelDisplayTitle: "Level Display Settings",
@@ -2674,6 +2684,7 @@ export const resources = {
             client: {
               lr2: "LR2",
               beatoraja: "Beatoraja",
+              bmz: "BMZ",
             },
             window: "直近1か月にサーバーへ同期された記録",
             empty: "まだ同期記録がありません",
@@ -3181,11 +3192,6 @@ export const resources = {
           add: "タグを追加",
           remove: "タグを削除: {{tag}}",
         },
-        sourceClient: {
-          clear: "クリア: {{value}}",
-          score: "スコア: {{value}}",
-          mixedRecord: "LR2 + beatoraja 混合記録",
-        },
       },
       fumenRowDetail: {
         loading: "読み込み中...",
@@ -3211,6 +3217,9 @@ export const resources = {
         clientLabel: {
           lr2: "LR2",
           beatoraja: "Beatoraja",
+          bmz_lr2oraja: "BMZ (LR2oraja)",
+          bmz_beatoraja: "BMZ (Beatoraja)",
+          bmz_lr2oraja_dx: "BMZ (LR2orajaDX)",
         },
       },
       dashboard: {
@@ -3231,6 +3240,10 @@ export const resources = {
           totalPlayTime: "総プレイ時間",
           totalNotes: "総撃破ノーツ数",
           allClients: "統合",
+          bmzRuleGroupAria: "BMZルール選択",
+          clientGroupAria: "本体選択",
+          bmzStatsRuleAgnostic: "プレイ数・プレイ時間・ノーツ数はルールに関係なくBMZ全体の値です。記録は選択したルール基準で表示されます。",
+          bmzRuleNoRecords: "このルールの記録はありません",
           noValue: "なし",
           noPlayerStats: "同期されたデータにプレイヤー統計がないため、集計できません。",
         },
@@ -3477,6 +3490,7 @@ export const resources = {
           courseActiveTooltip: "現在サーバーで有効になっているコースです。",
           courseInactiveTooltip: "現在サーバーで無効になっているコースです。対応していない条件、または新しいバージョンのリリースにより無効になっている可能性があります。",
           clientType: "クライアント",
+          bmzGroup: "BMZルール",
           conditions: "目標条件",
           save: "目標を保存",
           saveError: "目標を保存できませんでした。",
@@ -3618,6 +3632,7 @@ export const resources = {
           enablePerClientAria: "本体別モードを有効化",
           client: "本体",
           clientAll: "すべて",
+          clientBmz: "BMZ",
         },
         preferences: {
           levelDisplayTitle: "レベル表示設定",

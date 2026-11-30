@@ -21,6 +21,7 @@ import { Pagination } from "@/components/common/Pagination";
 import { useFumensList } from "@/hooks/use-fumens-list";
 import { useAuthStore } from "@/stores/auth";
 import { api } from "@/lib/api";
+import { SONG_ENUM_OPTIONS } from "@/lib/songs-search-core.mjs";
 import type { DifficultyTable, FumenSearchField, FumenSearchMode } from "@/types";
 
 const FUMEN_FIELD_DEFS = [
@@ -43,12 +44,7 @@ const FUMEN_FIELD_DEFS = [
 
 const TEXT_SEARCH_FIELDS = new Set<FumenSearchField>(["title_artist", "title", "artist"]);
 
-const ENUM_OPTIONS: Partial<Record<FumenSearchField, readonly string[]>> = {
-  clear:  ["MAX", "PERFECT", "FC", "EXHARD", "HARD", "NORMAL", "EASY", "ASSIST", "FAILED", "NO PLAY"],
-  rank:   ["MAX", "MAX-", "AAA", "AA", "A", "B", "C", "D", "E", "F"],
-  option: ["正", "鏡", "乱", "R乱", "S乱", "螺", "H乱", "全皿", "EX乱", "EXS乱"],
-  env:    ["LR", "BR"],
-};
+const ENUM_OPTIONS: Partial<Record<FumenSearchField, readonly string[]>> = SONG_ENUM_OPTIONS;
 
 const NUMERIC_PLACEHOLDER: Partial<Record<FumenSearchField, string>> = {
   bpm:    "e.g. 150 / 120-180 / >=140",

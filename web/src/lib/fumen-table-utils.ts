@@ -1,5 +1,6 @@
 import type { ClipboardEvent } from "react";
 import * as XLSX from "xlsx";
+import { bmzArrangementLabel, isBmzClient } from "@/lib/client-types";
 
 export const CLEAR_ROW_CLASS: Record<number, string> = {
   0: "clear-row-0",
@@ -38,6 +39,10 @@ export const ARRANGEMENT_KANJI: Record<string, string> = {
   "ALL-SCRATCH": "全皿",
   "EX-RAN":      "EX乱",
   "EX-S-RAN":    "EXS乱",
+  FRANDOM:       "F乱",
+  MFRANDOM:      "MF乱",
+  "RANDOM-EX":   "乱EX",
+  "S-RANDOM-EX": "S乱EX",
 };
 
 const LR2_ARRANGEMENT_NAMES = [
@@ -65,6 +70,7 @@ export function parseArrangement(
     if (typeof option !== "number") return null;
     return BEA_ARRANGEMENT_NAMES[option] ?? null;
   }
+  if (isBmzClient(clientType)) return bmzArrangementLabel(options);
   return null;
 }
 

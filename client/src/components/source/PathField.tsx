@@ -18,6 +18,7 @@ export interface PathFieldProps {
   required?: boolean;
   hint?: string;
   validity?: ValidityState | null;
+  disabled?: boolean;
 }
 
 export function PathField({
@@ -33,6 +34,7 @@ export function PathField({
   required,
   hint,
   validity: externalValidity,
+  disabled,
 }: PathFieldProps) {
   const { t } = useTranslation();
   const [autoValidity, setAutoValidity] = useState<ValidityState | null>(null);
@@ -95,6 +97,7 @@ export function PathField({
             value={value ?? ""}
             placeholder={resolvedPlaceholder}
             onChange={(e) => onChange(e.target.value)}
+            disabled={disabled}
             autoComplete="off"
             spellCheck={false}
             autoCapitalize="off"
@@ -109,7 +112,7 @@ export function PathField({
           iconOnly
           onClick={onBrowse}
           aria-label={`${label} ${t("client.source.pathField.pickPath")}`}
-          disabled={!onBrowse}
+          disabled={!onBrowse || disabled}
           title={t("client.source.pathField.pickPath")}
         >
           <FolderOpen size={15} aria-hidden="true" />

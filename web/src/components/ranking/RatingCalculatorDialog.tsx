@@ -45,6 +45,10 @@ import { formatRatePercent } from "@/lib/rate-format";
 import { songHref } from "@/lib/song-href";
 import { formatTableLevelWithSymbolForDisplay } from "@/lib/table-level-display";
 import { cn } from "@/lib/utils";
+import { useAuthStore } from "@/stores/auth";
+import { useDashboardBmzRulePref } from "@/hooks/use-preferences";
+import { ClientTypeButtons } from "@/components/common/ClientTypeButtons";
+import { isBmzRule, judgmentFamily, resolveCalculatorClientType, shouldShowBmz } from "@/lib/client-types";
 
 /**
  * Clear types offered in the adjustable select, in display order. The UI keeps
@@ -102,10 +106,11 @@ export function minRateForRank(rank: string): number {
   return Math.round((RANK_MIN_RATES[rank] ?? 0) * 100) / 100;
 }
 
-/** Same 3-line client -> label-set dispatch as RecentActivity.tsx's local (unexported) `getClientLabels`. */
+/** Client -> clear-label set dispatch. BMZ rules use the Beatoraja label set. */
 export function getClientLabels(clientType: string) {
-  if (clientType === "lr2") return LR2_CLEAR_TYPE_LABELS;
-  if (clientType === "beatoraja") return BEATORAJA_CLEAR_TYPE_LABELS;
+  const family = judgmentFamily(clientType);
+  if (family === "lr2") return LR2_CLEAR_TYPE_LABELS;
+  if (family === "beatoraja") return BEATORAJA_CLEAR_TYPE_LABELS;
   return CLEAR_TYPE_LABELS;
 }
 
@@ -181,24 +186,6 @@ function currentClearForAdjustedClient(clearType: number | null, adjustedClientT
     if (raw === 6) return 5;
   }
   return Math.min(9, Math.max(0, Math.trunc(raw)));
-}
-
-function resolveMostRecentClientType(
-  lr2SyncedAt: string | null | undefined,
-  beatorajaSyncedAt: string | null | undefined,
-  fallback: string | null | undefined,
-): string {
-  if (lr2SyncedAt && beatorajaSyncedAt) {
-    const lr2Time = new Date(lr2SyncedAt).getTime();
-    const beatorajaTime = new Date(beatorajaSyncedAt).getTime();
-    if (Number.isFinite(lr2Time) && Number.isFinite(beatorajaTime) && beatorajaTime > lr2Time) {
-      return "beatoraja";
-    }
-    return "lr2";
-  }
-  if (lr2SyncedAt) return "lr2";
-  if (beatorajaSyncedAt) return "beatoraja";
-  return fallback === "lr2" || fallback === "beatoraja" ? fallback : "lr2";
 }
 
 interface CalcResult {
@@ -422,15 +409,27 @@ export function RatingCalculatorDialog({
   const userPickedClientRef = useRef(false);
   const lr2Summary = usePlaySummary("lr2", userId ?? undefined, open && !!userId);
   const beatorajaSummary = usePlaySummary("beatoraja", userId ?? undefined, open && !!userId);
+  const allSummary = usePlaySummary("all", userId ?? undefined, open && !!userId);
+  const showBmz = shouldShowBmz(allSummary.data) || isBmzRule(adjustedClientType);
+
+  const authUser = useAuthStore((state) => state.user);
+  const viewingOwn = !userId || userId === authUser?.id;
+  const bmzPref = useDashboardBmzRulePref(viewingOwn);
+  const bmzCounts = allSummary.data?.bmz_rule_counts;
+  // BMZ defaults apply only once all summaries have loaded, so LR2/Beatoraja users never flash a BMZ rule.
+  const summariesLoaded = lr2Summary.isSuccess && beatorajaSummary.isSuccess && allSummary.isSuccess;
+  const bmzDefault = summariesLoaded && shouldShowBmz(allSummary.data) ? { pref: bmzPref, counts: bmzCounts } : null;
 
   const preferredClientType = useMemo(
     () =>
-      resolveMostRecentClientType(
+      resolveCalculatorClientType(
         lr2Summary.data?.last_synced_at,
         beatorajaSummary.data?.last_synced_at,
         clientType,
+        bmzDefault,
       ),
-    [lr2Summary.data?.last_synced_at, beatorajaSummary.data?.last_synced_at, clientType],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [lr2Summary.data?.last_synced_at, beatorajaSummary.data?.last_synced_at, clientType, bmzDefault?.pref, bmzCounts, summariesLoaded],
   );
 
   useEffect(() => {
@@ -743,29 +742,18 @@ export function RatingCalculatorDialog({
           {/* Adjusted table (editable) */}
           <div className="overflow-hidden rounded-xl border border-border bg-card/60">
             <SectionTitle label={t("ranking.detail.calculator.adjusted")} accent>
-              <div className="ml-auto flex items-center gap-1">
-                {(["lr2", "beatoraja"] as const).map((ct) => (
-                  <button
-                    key={ct}
-                    type="button"
-                    onClick={() => {
-                      setAdjustedClientType(ct);
-                      userPickedClientRef.current = true;
-                      if (ct === "lr2" && (clearType === 2 || clearType === 6)) {
-                        setClearType(clearType === 2 ? 1 : 5);
-                      }
-                    }}
-                    className={cn(
-                      "rounded-md border px-2 py-1 text-caption font-semibold transition-colors",
-                      adjustedClientType === ct
-                        ? "border-primary bg-primary/10 text-primary"
-                        : "border-border bg-card text-muted-foreground hover:border-primary/50",
-                    )}
-                  >
-                    {ct === "lr2" ? "LR2" : "Beatoraja"}
-                  </button>
-                ))}
-              </div>
+              <ClientTypeButtons
+                value={adjustedClientType}
+                showBmz={showBmz}
+                defaultBmzRule={isBmzRule(preferredClientType) ? preferredClientType : null}
+                onChange={(ct) => {
+                  setAdjustedClientType(ct);
+                  userPickedClientRef.current = true;
+                  if (ct === "lr2" && (clearType === 2 || clearType === 6)) {
+                    setClearType(clearType === 2 ? 1 : 5);
+                  }
+                }}
+              />
             </SectionTitle>
             <ColumnHeaderRow
               t={t}

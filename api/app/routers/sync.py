@@ -5,7 +5,7 @@ from datetime import date as date_cls
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from sqlalchemy import Date, cast, func, literal, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,6 +22,15 @@ from app.services.goal_evaluator import (
     evaluate_and_mark_achieved,
 )
 from app.services.score_row_detail import match_course_from_hash
+from app.utils.client_types import (
+    SCORE_CLIENT_TYPES,
+    STATS_CLIENT_TYPES,
+    eligible_score,
+    is_bmz,
+    is_eligible_score,
+    judgment_family,
+    score_event_sort_key,
+)
 from app.utils.score_rank import rank_from_exscore, rate_from_exscore
 
 router = APIRouter(prefix="/sync", tags=["sync"])
@@ -38,7 +47,7 @@ def _compute_score_fields(
         return None, None, None
     if client_type == "lr2":
         exscore = judgments.get("perfect", 0) * 2 + judgments.get("great", 0)
-    elif client_type == "beatoraja":
+    elif judgment_family(client_type) == "beatoraja":
         exscore = (
             (judgments.get("epg", 0) + judgments.get("lpg", 0)) * 2
             + judgments.get("egr", 0)
@@ -52,6 +61,17 @@ def _compute_score_fields(
     rate = rate_from_exscore(exscore, notes)
     rank = rank_from_exscore(exscore, notes)
     return exscore, rate, rank
+
+
+# Keys older clients may still send; they are never stored.
+_OBSOLETE_OPTION_KEYS = frozenset({"bmz_evidence"})
+
+
+def _without_obsolete_options(options: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return options without retired keys, whatever their values."""
+    if options is None:
+        return None
+    return {key: value for key, value in options.items() if key not in _OBSOLETE_OPTION_KEYS}
 
 
 class ScoreSyncItem(BaseModel):
@@ -71,6 +91,12 @@ class ScoreSyncItem(BaseModel):
     clear_count: int | None = None
     recorded_at: datetime | None = None
     song_hashes: list[dict[str, Any]] = []  # for course definition
+
+    @field_validator("options")
+    @classmethod
+    def _discard_obsolete_options(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Drop retired option keys before any value can be persisted."""
+        return _without_obsolete_options(value)
 
 
 class PlayerStats(BaseModel):
@@ -93,6 +119,7 @@ class SyncResponse(BaseModel):
     inserted_scores: int = 0
     skipped_scores: int = 0
     metadata_updated: int = 0
+    has_event_metadata_changes: bool = False
     errors: list[str] = []
     debug_updates: list[dict] = []
 
@@ -337,6 +364,11 @@ async def _fetch_current_bests(
                 "_latest_fumen_id": None,
             }
         entry = bests[key]
+        if is_bmz(row.client_type) and row.scorehash:
+            # Excluded rows stay addressable for exact-scorehash metadata repair.
+            entry.setdefault("_bmz_rows_by_scorehash", {})[_scorehash_identity_key(row)] = row
+        if not is_eligible_score(row.client_type, row.options):
+            continue
         if row.clear_type is not None and (entry["clear_type"] is None or row.clear_type > entry["clear_type"]):
             entry["clear_type"] = row.clear_type
         if row.exscore is not None and (entry["exscore"] is None or row.exscore > entry["exscore"]):
@@ -349,9 +381,7 @@ async def _fetch_current_bests(
             entry["play_count"] = row.play_count
         # Track metadata from the latest effective row. LR2 rows often have no
         # recorded_at, so synced_at provides a stable fallback for repeat syncs.
-        latest_ts = row.recorded_at or row.synced_at
-        sort_ts = latest_ts or datetime.min.replace(tzinfo=UTC)
-        sort_key = (sort_ts, str(row.id))
+        sort_key = (*score_event_sort_key(row.recorded_at, row.synced_at, row.options), str(row.id))
         if entry["_latest_sort_key"] is None or sort_key > entry["_latest_sort_key"]:
             entry["_latest_recorded_at"] = row.recorded_at
             entry["_latest_synced_at"] = row.synced_at
@@ -524,15 +554,101 @@ async def _fetch_same_day_rows(
         )
     )
     for row in rows_result.scalars().all():
-        if row.recorded_at is None:
+        if row.recorded_at is None or not is_eligible_score(row.client_type, row.options):
             continue
         d = row.recorded_at.date()
         hash_key = row.fumen_sha256 or row.fumen_md5
         k = (hash_key, row.client_type, d)
         existing = result_map.get(k)
-        if existing is None or (row.recorded_at > existing.recorded_at):
+        if existing is None or score_event_sort_key(row.recorded_at, row.synced_at, row.options) > score_event_sort_key(existing.recorded_at, existing.synced_at, existing.options):
             result_map[k] = row
     return result_map
+
+
+# Options describing the play itself; the rest follow the winning EX record.
+_BMZ_CONTRACT_KEYS = (
+    "bmz_import_only", "bmz_event_order", "bmz_baseline", "bmz_native_best",
+    "bmz_event_state", "bmz_state_history", "bmz_revision", "source_kinds", "imported_play_count",
+    "battle_best",
+)
+
+
+def _bmz_revision(options: dict | None) -> tuple[int, ...]:
+    """Return a payload's chart-and-rule source revision, ordered oldest first."""
+    return tuple((options or {}).get("bmz_revision") or (0, 0))
+
+
+def _affects_bmz_events(existing: UserScore, changes: dict[str, Any]) -> bool:
+    """Return whether a refresh changes anything beyond the source revision."""
+    if set(changes) != {"options"}:
+        return True
+    before, after = (
+        {key: value for key, value in (options or {}).items() if key != "bmz_revision"}
+        for options in (existing.options, changes["options"])
+    )
+    return before != after
+
+
+def _refresh_bmz_play(
+    existing: UserScore,
+    item: "ScoreSyncItem",
+    exscore: int | None,
+    rate: float | None,
+    rank: str | None,
+) -> dict[str, Any]:
+    """Return changes refreshing the stored row of an already synchronized play.
+
+    Performance only ever improves. Play evidence is replaced by the payload of
+    an equal or newer source revision, even when it narrows this play (a
+    backdated record can split a same-day group); older revisions change nothing.
+    """
+    if _bmz_revision(item.options) < _bmz_revision(existing.options):
+        return {}
+    incoming_wins = exscore is not None and (existing.exscore is None or exscore >= existing.exscore)
+    values: dict[str, Any] = {
+        "clear_type": _pick(item.clear_type, existing.clear_type, higher_better=True),
+        "exscore": _pick(exscore, existing.exscore, higher_better=True),
+        "min_bp": _pick(item.min_bp, existing.min_bp, higher_better=False),
+        "max_combo": _pick(item.max_combo, existing.max_combo, higher_better=True),
+        "play_count": _pick(item.play_count, existing.play_count, higher_better=True),
+        "clear_count": _pick(item.clear_count, existing.clear_count, higher_better=True),
+    }
+    if incoming_wins:
+        values.update(rate=rate, rank=rank, judgments=item.judgments)
+    base = (item.options if incoming_wins else _without_obsolete_options(existing.options)) or {}
+    options = {key: value for key, value in base.items() if key not in _BMZ_CONTRACT_KEYS}
+    options.update({key: value for key, value in (item.options or {}).items() if key in _BMZ_CONTRACT_KEYS})
+    claimed = {"clear_type": item.clear_type, "exscore": exscore, "min_bp": item.min_bp, "max_combo": item.max_combo}
+    if "bmz_event_state" not in options and any(values[key] != value for key, value in claimed.items()):
+        # A kept better value must not become part of the play.
+        options["bmz_event_state"] = {
+            **claimed, "notes": item.notes, "play_count": item.play_count, "clear_count": item.clear_count,
+        }
+    # A row without metadata stays NULL instead of turning into an empty object.
+    values["options"] = options if options or existing.options else existing.options
+    changes = {field: value for field, value in values.items() if getattr(existing, field) != value}
+    if item.recorded_at and (
+        existing.recorded_at is None
+        or score_event_sort_key(item.recorded_at, None, None) != score_event_sort_key(existing.recorded_at, None, None)
+    ):
+        changes["recorded_at"] = item.recorded_at
+    return changes
+
+
+def _goal_event_fields(item: ScoreSyncItem, rate: float | None, rank: str | None) -> dict[str, Any]:
+    """Use actual BMZ native-segment performance instead of the accepted cumulative best."""
+    if not is_bmz(item.client_type):
+        return {"clear_type": item.clear_type, "min_bp": item.min_bp, "rate": rate, "rank": rank}
+    native = (item.options or {}).get("bmz_native_best")
+    if not isinstance(native, dict):
+        # Without play evidence, inherited cumulative values cannot be credited to a play.
+        return dict.fromkeys(("clear_type", "min_bp", "rate", "rank"))
+    notes = native.get("notes")
+    native_exscore, native_rate, native_rank = _compute_score_fields(item.client_type, native.get("judgments"), notes)
+    if native_exscore is None and native.get("exscore") is not None and notes:
+        native_rate = rate_from_exscore(native["exscore"], notes)
+        native_rank = rank_from_exscore(native["exscore"], notes)
+    return {"clear_type": native.get("clear_type"), "min_bp": native.get("min_bp"), "rate": native_rate, "rank": native_rank}
 
 
 def _is_improvement(
@@ -639,6 +755,7 @@ async def sync_data(
     inserted_scores = 0
     skipped_scores = 0
     metadata_updated = 0
+    bmz_event_metadata_changed = False
     now = datetime.now(UTC)
     touched_fumen_ids: set[Any] = set()
 
@@ -646,11 +763,18 @@ async def sync_data(
         await db.commit()
         return SyncResponse(synced_scores=0, skipped_scores=0, errors=[])
 
-    syncable_scores = [item for item in payload.scores if _is_syncable_score(item)]
+    for item in payload.scores:
+        if item.client_type not in SCORE_CLIENT_TYPES:
+            errors.append(f"Unsupported score client_type: {item.client_type}")
+    for item in payload.player_stats:
+        if item.client_type not in STATS_CLIENT_TYPES:
+            errors.append(f"Unsupported stats client_type: {item.client_type}")
+    payload = payload.model_copy(update={"player_stats": [item for item in payload.player_stats if item.client_type in STATS_CLIENT_TYPES]})
+    syncable_scores = [item for item in payload.scores if item.client_type in SCORE_CLIENT_TYPES and _is_syncable_score(item)]
     skipped_scores = len(payload.scores) - len(syncable_scores)
     if not syncable_scores and not payload.player_stats:
         await db.commit()
-        return SyncResponse(synced_scores=0, skipped_scores=skipped_scores, errors=[])
+        return SyncResponse(synced_scores=0, skipped_scores=skipped_scores, errors=errors)
 
     # ── Goal achievement detection (Task 10) ────────────────────────────────────
     # Cheap existence check so the (currently 100%) of users with no goals pay
@@ -668,6 +792,39 @@ async def sync_data(
     # this batch; courses are a small, bounded config-driven table so a single
     # full-table fetch per sync batch (not per item) is cheap.
     courses_for_matching: list[Course] | None = None
+
+    async def collect_goal_candidate(item: ScoreSyncItem, rate: float | None, rank: str | None) -> None:
+        nonlocal courses_for_matching
+        is_course = bool(item.fumen_hash_others)
+        event_fields = _goal_event_fields(item, rate, rank)
+        resolved_course_id = None
+        if is_course:
+            if courses_for_matching is None:
+                courses_result = await db.execute(
+                    select(Course).where(Course.is_active.is_(True))
+                )
+                courses_for_matching = list(courses_result.scalars().all())
+            matched_course = match_course_from_hash(
+                courses_for_matching, item.fumen_hash_others, item.client_type
+            )
+            if matched_course is not None:
+                resolved_course_id = matched_course.id
+        if not is_course or resolved_course_id is not None:
+            achievement_candidates.append(
+                GoalAchievementCandidate(
+                    user_id=current_user.id,
+                    client_type=item.client_type,
+                    goal_type="course" if is_course else "chart",
+                    fumen_sha256=None if is_course else item.fumen_sha256,
+                    fumen_md5=None if is_course else item.fumen_md5,
+                    course_id=resolved_course_id,
+                    clear_type=event_fields["clear_type"],
+                    min_bp=event_fields["min_bp"],
+                    rank=event_fields["rank"],
+                    rate=event_fields["rate"],
+                    recorded_at=item.recorded_at or now,
+                )
+            )
 
     # ── Bulk pre-fetch per-field bests ──────────────────────────────────────────
     current_bests: dict[tuple, dict[str, Any]] = {}
@@ -752,9 +909,49 @@ async def sync_data(
                 )
 
                 best = current_bests.get(best_key)
+                modern_segment = is_bmz(item.client_type)
+                # BMZ accepts only identified native plays; import-only and
+                # import-accumulating payloads are neither history nor lane state.
+                if modern_segment and not (
+                    item.scorehash and is_eligible_score(item.client_type, item.options)
+                ):
+                    skipped_scores += 1
+                    continue
+                identity = _scorehash_identity_key(item)
+                if modern_segment and identity in existing_scorehashes:
+                    existing_play = (best or {}).get("_bmz_rows_by_scorehash", {}).get(identity)
+                    changes = (
+                        _refresh_bmz_play(existing_play, item, exscore, rate, rank)
+                        if existing_play is not None
+                        else {}
+                    )
+                    if not changes:
+                        skipped_scores += 1
+                        continue
+                    new_evidence = "recorded_at" in changes or (
+                        (existing_play.options or {}).get("bmz_native_best") != (item.options or {}).get("bmz_native_best")
+                    )
+                    # A newer revision alone must not invalidate derived events.
+                    affects_events = _affects_bmz_events(existing_play, changes)
+                    async with db.begin_nested():
+                        await db.execute(
+                            update(UserScore)
+                            .where(UserScore.id == existing_play.id)
+                            .values(**changes, **({"synced_at": now} if affects_events else {}))
+                        )
+                    for field, value in changes.items():
+                        setattr(existing_play, field, value)
+                    metadata_updated += 1
+                    bmz_event_metadata_changed = bmz_event_metadata_changed or affects_events
+                    if resolved_fumen_id is not None:
+                        touched_fumen_ids.add(resolved_fumen_id)
+                    if has_active_goals and new_evidence:
+                        await collect_goal_candidate(item, rate, rank)
+                    continue
 
                 # ── Improvement check ───────────────────────────────────────
-                if not _is_improvement(item, exscore, best):
+                improves = _is_improvement(item, exscore, best)
+                if not improves and not modern_segment:
                     # Check if non-performance metadata changed on the most recent existing row.
                     # judgments/options/clear_count from the client may have been updated
                     # even when the score itself did not improve.
@@ -865,6 +1062,9 @@ async def sync_data(
                     hash_key = item.fumen_sha256 or item.fumen_md5
                     same_day_key = (hash_key, item.client_type, item.recorded_at.date())
                     existing_same_day = same_day_map.get(same_day_key)
+                    if modern_segment:
+                        # Segments have stable identities; replay must not merge across later origins.
+                        existing_same_day = None
 
                 async with db.begin_nested():
                     if existing_same_day is not None:
@@ -1020,17 +1220,17 @@ async def sync_data(
                         entry["min_bp"] = item.min_bp
                     if item.max_combo is not None and (entry["max_combo"] is None or item.max_combo >= entry["max_combo"]):
                         entry["max_combo"] = item.max_combo
-                entry["_latest_row_id"] = new_id
-                entry["_latest_recorded_at"] = item.recorded_at
-                entry["_latest_synced_at"] = now
-                entry["_latest_sort_key"] = (
-                    item.recorded_at or now,
-                    str(new_id),
-                )
-                entry["_latest_judgments"] = item.judgments
-                entry["_latest_options"] = item.options
-                entry["_latest_clear_count"] = item.clear_count
-                entry["_latest_scorehash"] = item.scorehash
+                incoming_sort_key = (*score_event_sort_key(item.recorded_at, now, item.options), str(new_id))
+                latest_sort_key = (*score_event_sort_key(entry.get("_latest_recorded_at"), entry.get("_latest_synced_at"), entry.get("_latest_options")), str(entry.get("_latest_row_id") or ""))
+                if incoming_sort_key >= latest_sort_key:
+                    entry["_latest_row_id"] = new_id
+                    entry["_latest_recorded_at"] = item.recorded_at
+                    entry["_latest_synced_at"] = now
+                    entry["_latest_sort_key"] = incoming_sort_key
+                    entry["_latest_judgments"] = item.judgments
+                    entry["_latest_options"] = item.options
+                    entry["_latest_clear_count"] = item.clear_count
+                    entry["_latest_scorehash"] = item.scorehash
 
                 # ── Goal achievement candidate (Task 10) ────────────────────
                 # Every code path reaching this point represents an item that
@@ -1038,34 +1238,7 @@ async def sync_data(
                 # updates and skips `continue` before this line) — so it's the
                 # single correct place to collect achievement candidates.
                 if has_active_goals:
-                    resolved_course_id = None
-                    if is_course:
-                        if courses_for_matching is None:
-                            courses_result = await db.execute(
-                                select(Course).where(Course.is_active.is_(True))
-                            )
-                            courses_for_matching = list(courses_result.scalars().all())
-                        matched_course = match_course_from_hash(
-                            courses_for_matching, item.fumen_hash_others, item.client_type
-                        )
-                        if matched_course is not None:
-                            resolved_course_id = matched_course.id
-                    if not is_course or resolved_course_id is not None:
-                        achievement_candidates.append(
-                            GoalAchievementCandidate(
-                                user_id=current_user.id,
-                                client_type=item.client_type,
-                                goal_type="course" if is_course else "chart",
-                                fumen_sha256=None if is_course else item.fumen_sha256,
-                                fumen_md5=None if is_course else item.fumen_md5,
-                                course_id=resolved_course_id,
-                                clear_type=item.clear_type,
-                                min_bp=item.min_bp,
-                                rank=rank,
-                                rate=rate,
-                                recorded_at=item.recorded_at or now,
-                            )
-                        )
+                    await collect_goal_candidate(item, rate, rank)
 
                 synced_scores += 1
             except Exception as e:
@@ -1128,26 +1301,33 @@ async def sync_data(
                     judgments=ps.judgments,
                 ))
 
-        # Set first_synced_at[client_type] if not already recorded
-        for ct in {ps.client_type for ps in payload.player_stats}:
-            await db.execute(
-                text("""
-                    UPDATE users
-                    SET first_synced_at = (
-                        CASE WHEN first_synced_at IS NOT NULL AND jsonb_typeof(first_synced_at) = 'object'
-                             THEN first_synced_at
-                             ELSE '{}'::jsonb
-                        END
-                    ) || jsonb_build_object(:ct, CAST(:ts AS TEXT))
-                    WHERE id = :uid
-                      AND (
-                        first_synced_at IS NULL
-                        OR jsonb_typeof(first_synced_at) != 'object'
-                        OR first_synced_at->:ct IS NULL
-                      )
-                """),
-                {"uid": str(current_user.id), "ct": ct, "ts": now.isoformat()},
-            )
+    # Set first_synced_at[client_type] if not already recorded
+    first_clients = {ps.client_type for ps in payload.player_stats}
+    if any(
+        is_bmz(item.client_type) and is_eligible_score(item.client_type, item.options)
+        for item in syncable_scores
+    ):
+        first_clients.add("bmz")
+    for ct in first_clients:
+        await db.execute(
+            text("""
+                UPDATE users
+                SET first_synced_at = (
+                    CASE WHEN first_synced_at IS NOT NULL AND jsonb_typeof(first_synced_at) = 'object'
+                         THEN first_synced_at
+                         ELSE '{}'::jsonb
+                    END
+                ) || jsonb_build_object(:ct, CAST(:ts AS TEXT))
+                WHERE id = :uid
+                  AND (
+                    first_synced_at IS NULL
+                    OR jsonb_typeof(first_synced_at) != 'object'
+                    OR first_synced_at->:ct IS NULL
+                  )
+            """),
+            {"uid": str(current_user.id), "ct": ct, "ts": now.isoformat()},
+        )
+
 
     # fumens.sha256 backfill — Beatoraja sync 에 포함된 (sha256, md5) 페어로
     # fumens 테이블의 sha256=NULL 행을 즉시 채운다. 이렇게 하면 이후 단위인정
@@ -1215,6 +1395,8 @@ async def sync_data(
             )
 
     # Trigger ranking recalculation for this user in the background
+    if bmz_event_metadata_changed:
+        payload = payload.model_copy(update={"has_previous_score_changes": True})
     if _should_enqueue_ranking_recalculation(payload, synced_scores, inserted_scores):
         try:
             from app.tasks.ranking_calculator import recalculate_user_rankings
@@ -1227,6 +1409,7 @@ async def sync_data(
         inserted_scores=inserted_scores,
         skipped_scores=skipped_scores,
         metadata_updated=metadata_updated,
+        has_event_metadata_changes=bmz_event_metadata_changed,
         errors=errors,
         debug_updates=debug_updates_list,
     )
@@ -1239,7 +1422,7 @@ async def get_sync_status(
 ) -> dict[str, Any]:
     """Get sync status for the current user."""
     scores_count = await db.execute(
-        select(func.count(UserScore.id)).where(UserScore.user_id == current_user.id)
+        select(func.count(UserScore.id)).where(UserScore.user_id == current_user.id, eligible_score(UserScore))
     )
     last_synced = await db.execute(
         select(func.max(UserScore.synced_at)).where(UserScore.user_id == current_user.id)

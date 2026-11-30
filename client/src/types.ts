@@ -1,4 +1,4 @@
-export type ClientType = "lr2" | "beatoraja";
+export type ClientType = "lr2" | "beatoraja" | "bmz";
 
 export type ClientFilter = "all" | ClientType;
 
@@ -12,6 +12,12 @@ export interface ClientConfig {
   beatoraja_db_dir: string | null;
   beatoraja_songdata_db_path: string | null;
   beatoraja_songinfo_db_path: string | null;
+  bmz_score_db_path: string | null;
+  bmz_library_db_path: string | null;
+  bmz_player_uuid: string | null;
+  bmz_last_history_id: number | null;
+  bmz_last_course_id: number | null;
+  bmz_last_synced_at: string | null;
   last_synced_at: string | null;
   client_types: ClientType[];
   refresh_token_expire_days: number;
@@ -66,6 +72,14 @@ export type SyncStage =
 export interface SyncRequest {
   client_filter: ClientFilter;
   full_sync: boolean;
+  /** Sent only after the user confirmed a BMZ profile change. */
+  bmz_confirm_profile_change?: boolean;
+}
+
+export interface BmzDetectedPaths {
+  score_db_path: string | null;
+  library_db_path: string | null;
+  data_dir: string | null;
 }
 
 export interface SyncRunHandle {

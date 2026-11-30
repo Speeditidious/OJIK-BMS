@@ -6,6 +6,7 @@ import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { HeatmapDay, CourseActivityItem } from "@/hooks/use-analysis";
 import { localeFromLanguage } from "@/lib/i18n/locale";
+import { isFirstSyncDate, visibleFirstSyncDates, type FirstSyncDates } from "@/lib/client-types";
 
 interface ActivityCalendarProps {
   data: HeatmapDay[];
@@ -13,10 +14,14 @@ interface ActivityCalendarProps {
   month: number; // 1-based
   onDayClick: (date: string) => void;
   onMonthChange: (year: number, month: number) => void;
-  firstSyncDates?: { lr2?: string; beatoraja?: string };
+  firstSyncDates?: FirstSyncDates;
+  /** Selected client filter; first-sync markers of other families are ignored. */
+  clientType?: string;
   /** Per-client heatmap data — when both provided, dots are split by client */
   dataLr2?: HeatmapDay[];
   dataBeatoraja?: HeatmapDay[];
+  /** BMZ series (client_type=bmz, all three rules combined) */
+  dataBmz?: HeatmapDay[];
   courseData?: CourseActivityItem[];
   ratingUpdatesData?: Array<{ date: string; count: number }>;
   ratingUpdatesPending?: boolean;
@@ -41,6 +46,13 @@ interface DotItem {
   color: "primary" | "accent" | "play" | "new-play" | "rating" | "goal";
 }
 
+/** Per-client counts for one day, used to split calendar dots by client. */
+interface ClientDayCounts {
+  updates?: number;
+  newPlays?: number;
+  plays?: number;
+}
+
 function getDotItems(
   dateStr: string,
   updates: number,
@@ -48,13 +60,10 @@ function getDotItems(
   plays: number,
   ratingUpdates: number,
   t: (key: string, opts?: Record<string, unknown>) => string,
-  firstSyncDates?: { lr2?: string; beatoraja?: string },
-  lr2Updates?: number,
-  lr2NewPlays?: number,
-  lr2Plays?: number,
-  beatorajaUpdates?: number,
-  beatorajaNewPlays?: number,
-  beatorajaPlays?: number,
+  firstSyncDates?: FirstSyncDates,
+  lr2?: ClientDayCounts,
+  beatoraja?: ClientDayCounts,
+  bmz?: ClientDayCounts,
   courseInfo?: { count: number; hasFirstClear: boolean },
   goalsAchieved?: number,
 ): DotItem[] {
@@ -63,23 +72,34 @@ function getDotItems(
     dots.push({ label: `LR2 ${t("dashboard.activity.firstSync")}`, color: "accent" });
   if (firstSyncDates?.beatoraja === dateStr)
     dots.push({ label: `Beatoraja ${t("dashboard.activity.firstSync")}`, color: "accent" });
+  if (firstSyncDates?.bmz === dateStr)
+    dots.push({ label: `BMZ ${t("dashboard.activity.firstSync")}`, color: "accent" });
   if (courseInfo) {
     const prefix = courseInfo.hasFirstClear ? "★ " : "";
     dots.push({ label: `${prefix}${t("dashboard.activity.courseClear", { count: courseInfo.count })}`, color: "accent" });
   }
-  if (lr2Updates !== undefined && beatorajaUpdates !== undefined) {
-    if (lr2Updates > 0) dots.push({ label: `${t("dashboard.activity.scoreUpdates", { count: lr2Updates })} (LR2)`, color: "primary" });
-    if (beatorajaUpdates > 0) dots.push({ label: `${t("dashboard.activity.scoreUpdates", { count: beatorajaUpdates })} (Beatoraja)`, color: "primary" });
-    if ((lr2NewPlays ?? 0) > 0) dots.push({ label: `${t("dashboard.activity.newPlays", { count: lr2NewPlays })} (LR2)`, color: "new-play" });
-    if ((beatorajaNewPlays ?? 0) > 0) dots.push({ label: `${t("dashboard.activity.newPlays", { count: beatorajaNewPlays })} (Beatoraja)`, color: "new-play" });
-    if ((lr2Plays ?? 0) > 0) dots.push({ label: `${t("dashboard.activity.plays", { count: lr2Plays })} (LR2)`, color: "play" });
-    if ((beatorajaPlays ?? 0) > 0) dots.push({ label: `${t("dashboard.activity.plays", { count: beatorajaPlays })} (Beatoraja)`, color: "play" });
+  if (lr2?.updates !== undefined && beatoraja?.updates !== undefined) {
+    // Per-client split: within each category the order is LR2 -> Beatoraja -> BMZ.
+    const clients: Array<[string, ClientDayCounts | undefined]> = [
+      ["LR2", lr2],
+      ["Beatoraja", beatoraja],
+      ...(bmz?.updates !== undefined ? ([["BMZ", bmz]] as Array<[string, ClientDayCounts]>) : []),
+    ];
+    for (const [name, c] of clients) {
+      if ((c?.updates ?? 0) > 0) dots.push({ label: `${t("dashboard.activity.scoreUpdates", { count: c?.updates })} (${name})`, color: "primary" });
+    }
+    for (const [name, c] of clients) {
+      if ((c?.newPlays ?? 0) > 0) dots.push({ label: `${t("dashboard.activity.newPlays", { count: c?.newPlays })} (${name})`, color: "new-play" });
+    }
+    for (const [name, c] of clients) {
+      if ((c?.plays ?? 0) > 0) dots.push({ label: `${t("dashboard.activity.plays", { count: c?.plays })} (${name})`, color: "play" });
+    }
   } else {
     if (updates > 0) dots.push({ label: t("dashboard.activity.scoreUpdates", { count: updates }), color: "primary" });
     if (newPlays > 0) dots.push({ label: t("dashboard.activity.newPlays", { count: newPlays }), color: "new-play" });
     if (plays > 0) dots.push({ label: t("dashboard.activity.plays", { count: plays }), color: "play" });
   }
-  const isFirstSync = firstSyncDates?.lr2 === dateStr || firstSyncDates?.beatoraja === dateStr;
+  const isFirstSync = isFirstSyncDate(firstSyncDates, dateStr);
   if (!isFirstSync && ratingUpdates > 0) {
     dots.push({ label: t("dashboard.activity.ratingUpdates", { count: ratingUpdates }), color: "rating" });
   }
@@ -95,9 +115,11 @@ export function ActivityCalendar({
   month,
   onDayClick,
   onMonthChange,
-  firstSyncDates,
+  firstSyncDates: allFirstSyncDates,
+  clientType,
   dataLr2,
   dataBeatoraja,
+  dataBmz,
   courseData,
   ratingUpdatesData,
   ratingUpdatesPending = false,
@@ -105,6 +127,10 @@ export function ActivityCalendar({
   renderNoteIndicator,
 }: ActivityCalendarProps) {
   const { t, i18n } = useTranslation();
+  const firstSyncDates = useMemo(
+    () => visibleFirstSyncDates(clientType, allFirstSyncDates),
+    [clientType, allFirstSyncDates],
+  );
   const dateLocale = localeFromLanguage(i18n.language);
   const weekdayLabels = useMemo(() => buildWeekdayLabels(dateLocale), [dateLocale]);
   const monthYearLabel = useMemo(
@@ -188,6 +214,17 @@ export function ActivityCalendar({
     return map;
   }, [dataBeatoraja]);
 
+  const bmzMaps = useMemo(() => {
+    if (!dataBmz) return undefined;
+    const maps = { updates: {} as Record<string, number>, newPlays: {} as Record<string, number>, plays: {} as Record<string, number> };
+    for (const d of dataBmz) {
+      maps.updates[d.date] = d.updates;
+      maps.newPlays[d.date] = d.new_plays ?? 0;
+      maps.plays[d.date] = d.plays;
+    }
+    return maps;
+  }, [dataBmz]);
+
   const courseMap = useMemo(() => {
     if (!courseData?.length) return {} as Record<string, { count: number; hasFirstClear: boolean }>;
     const map: Record<string, { count: number; hasFirstClear: boolean }> = {};
@@ -270,7 +307,7 @@ export function ActivityCalendar({
           const ratingUpdates = ratingUpdatesMap[dateStr] ?? 0;
           const goalsAchieved = goalsAchievedMap[dateStr] ?? 0;
           const isToday = dateStr === todayStr;
-          const cellIsFirstSync = firstSyncDates?.lr2 === dateStr || firstSyncDates?.beatoraja === dateStr;
+          const cellIsFirstSync = isFirstSyncDate(firstSyncDates, dateStr);
           const dots = getDotItems(
             dateStr,
             updates,
@@ -279,12 +316,23 @@ export function ActivityCalendar({
             ratingUpdates,
             t,
             firstSyncDates,
-            lr2UpdatesMap?.[dateStr] ?? (lr2UpdatesMap ? 0 : undefined),
-            lr2NewPlaysMap?.[dateStr] ?? (lr2NewPlaysMap ? 0 : undefined),
-            lr2PlaysMap?.[dateStr] ?? (lr2PlaysMap ? 0 : undefined),
-            beatorajaUpdatesMap?.[dateStr] ?? (beatorajaUpdatesMap ? 0 : undefined),
-            beatorajaNewPlaysMap?.[dateStr] ?? (beatorajaNewPlaysMap ? 0 : undefined),
-            beatorajaPlaysMap?.[dateStr] ?? (beatorajaPlaysMap ? 0 : undefined),
+            {
+              updates: lr2UpdatesMap?.[dateStr] ?? (lr2UpdatesMap ? 0 : undefined),
+              newPlays: lr2NewPlaysMap?.[dateStr] ?? (lr2NewPlaysMap ? 0 : undefined),
+              plays: lr2PlaysMap?.[dateStr] ?? (lr2PlaysMap ? 0 : undefined),
+            },
+            {
+              updates: beatorajaUpdatesMap?.[dateStr] ?? (beatorajaUpdatesMap ? 0 : undefined),
+              newPlays: beatorajaNewPlaysMap?.[dateStr] ?? (beatorajaNewPlaysMap ? 0 : undefined),
+              plays: beatorajaPlaysMap?.[dateStr] ?? (beatorajaPlaysMap ? 0 : undefined),
+            },
+            bmzMaps
+              ? {
+                  updates: bmzMaps.updates[dateStr] ?? 0,
+                  newPlays: bmzMaps.newPlays[dateStr] ?? 0,
+                  plays: bmzMaps.plays[dateStr] ?? 0,
+                }
+              : undefined,
             courseMap[dateStr],
             goalsAchieved,
           );

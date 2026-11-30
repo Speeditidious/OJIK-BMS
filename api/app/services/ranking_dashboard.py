@@ -27,6 +27,8 @@ from app.services.ranking_calculator import (
     standardize_rating,
 )
 from app.services.ranking_config import TableRankingConfig
+from app.utils.bmz_events import expand_bmz_history_rows
+from app.utils.client_types import is_bmz, is_bmz_imported_event, score_eligibility_sql
 from app.utils.score_rank import max_minus_score
 from app.utils.text_normalization import loose_text_matches
 
@@ -350,9 +352,9 @@ def resolve_best_state_row(
 
 
 def _env_rank(client_types: Iterable[str]) -> int:
-    unique = {client_type for client_type in client_types if client_type}
+    unique = {"bmz" if is_bmz(client_type) else client_type for client_type in client_types if client_type}
     if not unique:
-        return 3
+        return 4
     if len(unique) > 1:
         return 2
     only = next(iter(unique))
@@ -360,6 +362,8 @@ def _env_rank(client_types: Iterable[str]) -> int:
         return 0
     if only == "beatoraja":
         return 1
+    if only == "bmz":
+        return 3
     return 2
 
 
@@ -424,7 +428,7 @@ async def _query_per_client_bests(
     canonical fumen key.
     """
     result = await db.execute(
-        text("""
+        text(f"""
             WITH target_fumens AS (
                 SELECT f.fumen_id, f.sha256, f.md5
                 FROM fumen_table_entries fte
@@ -436,10 +440,13 @@ async def _query_per_client_bests(
                        us.clear_type, us.exscore, us.rate, us.rank, us.min_bp,
                        ROW_NUMBER() OVER (
                            PARTITION BY us.fumen_id, us.client_type
-                           ORDER BY COALESCE(us.recorded_at, us.synced_at) DESC NULLS LAST
+                           ORDER BY COALESCE(us.recorded_at, us.synced_at) DESC NULLS LAST,
+                                    COALESCE((us.options->>'bmz_event_order')::bigint, 0) DESC,
+                                    us.synced_at DESC
                        ) AS rn
                 FROM user_scores us
                 WHERE us.user_id = :user_id
+                  AND ({score_eligibility_sql()})
                   AND us.fumen_id IN (SELECT fumen_id FROM target_fumens)
             ),
             joined AS (
@@ -509,8 +516,8 @@ async def _query_best_state_times(
                     WHEN us.recorded_at IS NOT NULL THEN us.recorded_at
                     WHEN us.synced_at IS NULL THEN NULL
                     WHEN u.first_synced_at IS NULL THEN us.synced_at
-                    WHEN u.first_synced_at->>us.client_type IS NULL THEN us.synced_at
-                    WHEN us.synced_at <= ((u.first_synced_at->>us.client_type)::timestamptz + {INITIAL_SYNC_SQL_INTERVAL}) THEN NULL
+                    WHEN u.first_synced_at->>(CASE WHEN LEFT(us.client_type, 4) = 'bmz_' THEN 'bmz' ELSE us.client_type END) IS NULL THEN us.synced_at
+                    WHEN us.synced_at <= ((u.first_synced_at->>(CASE WHEN LEFT(us.client_type, 4) = 'bmz_' THEN 'bmz' ELSE us.client_type END))::timestamptz + {INITIAL_SYNC_SQL_INTERVAL}) THEN NULL
                     ELSE us.synced_at
                 END AS display_recorded_at,
                 COALESCE(us.recorded_at, us.synced_at) AS effective_ts
@@ -518,14 +525,15 @@ async def _query_best_state_times(
             JOIN users u ON u.id = us.user_id
             JOIN target_fumens tf ON us.fumen_id = tf.fumen_id
             WHERE us.user_id = :user_id
+                  AND ({score_eligibility_sql()})
               AND us.fumen_hash_others IS NULL
-            ORDER BY effective_ts ASC NULLS LAST
+            ORDER BY effective_ts ASC NULLS LAST, COALESCE((us.options->>'bmz_event_order')::bigint, 0), us.id
         """),
         {"table_id": str(table_id), "user_id": str(user_id)},
     )
 
     history_by_key: dict[tuple[str | None, str | None], list[dict[str, Any]]] = {}
-    for row in result.mappings().all():
+    for row in expand_bmz_history_rows([dict(row) for row in result.mappings().all()]):
         key = _canonical_key(row["fumen_sha256"], row["fumen_md5"], sha256_to_md5, md5_to_sha256)
         if key not in score_by_key:
             key = (row["tf_sha256"], row["tf_md5"])
@@ -893,7 +901,22 @@ async def _query_table_score_history(
     until_date: date,
     include_metadata: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Return `(targets, score_rows)` ordered for the rating-update sweep."""
+    """Return `(targets, score_rows)` ordered for the rating-update sweep.
+
+    Every state appears at the time it was known, up to ``until_date``.
+    """
+    targets, rows = await _fetch_table_score_rows(user_id, table_cfg, db, until_date, include_metadata)
+    return targets, expand_bmz_history_rows(rows, until_date)
+
+
+async def _fetch_table_score_rows(
+    user_id: uuid.UUID,
+    table_cfg: TableRankingConfig,
+    db: AsyncSession,
+    until_date: date,
+    include_metadata: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return targets and the stored rows played up to ``until_date``."""
     target_fumen_params = inspect.signature(query_target_fumen_details).parameters
     if "include_metadata" in target_fumen_params:
         target_fumens = await query_target_fumen_details(
@@ -904,7 +927,7 @@ async def _query_table_score_history(
     else:
         target_fumens = await query_target_fumen_details(table_cfg.table_id, db)
     result = await db.execute(
-        text("""
+        text(f"""
             SELECT
                 us.id AS score_id,
                 us.fumen_id,
@@ -920,6 +943,7 @@ async def _query_table_score_history(
                 COALESCE(us.recorded_at, us.synced_at) AS effective_ts
             FROM user_scores us
             WHERE us.user_id = :user_id
+                  AND ({score_eligibility_sql()})
               AND us.fumen_hash_others IS NULL
               AND COALESCE(us.recorded_at, us.synced_at)::date <= :until_date
               AND us.fumen_id IN (
@@ -927,7 +951,7 @@ async def _query_table_score_history(
                   FROM fumen_table_entries fte
                   WHERE fte.table_id = :table_id
               )
-            ORDER BY effective_ts ASC NULLS LAST
+            ORDER BY effective_ts ASC NULLS LAST, COALESCE((us.options->>'bmz_event_order')::bigint, 0), us.id
         """),
         {
             "user_id": str(user_id),
@@ -1113,6 +1137,20 @@ def _rating_order_key(
     )
 
 
+def _is_top_rating_key(key, current_values, targets_by_key, top_n: int) -> bool:
+    """Test current Top-N membership using the same title/hash tie order as displays."""
+    if top_n <= 0 or key not in targets_by_key or current_values.get(key, 0.0) <= 0:
+        return False
+    candidate_order = _rating_order_key(key, current_values, targets_by_key)
+    ahead = 0
+    for other, value in current_values.items():
+        if value > 0 and other in targets_by_key and _rating_order_key(other, current_values, targets_by_key) < candidate_order:
+            ahead += 1
+            if ahead >= top_n:
+                return False
+    return True
+
+
 def _ordered_top_keys_from_values(
     current_values: dict[tuple[str | None, str | None], float],
     targets_by_key: dict[tuple[str | None, str | None], dict[str, Any]],
@@ -1255,6 +1293,7 @@ async def _compute_rating_update_sweep(
         )
     else:
         targets, history_rows = await _query_table_score_history(user_id, table_cfg, db, end_date)
+    has_imported_events = any(is_bmz_imported_event(row.get("client_type"), row.get("options")) for row in history_rows)
     sha256_to_md5, md5_to_sha256 = _canonical_key_maps(targets)
     targets_by_key = {
         _canonical_key(target["sha256"], target["md5"], sha256_to_md5, md5_to_sha256): target
@@ -1295,6 +1334,8 @@ async def _compute_rating_update_sweep(
         previous_values_snapshot: dict[tuple[str | None, str | None], float] | None = None
         previous_top_keys_snapshot: set[tuple[str | None, str | None]] = set()
         day_updated_keys: set[tuple[str | None, str | None]] = set()
+        native_updated_keys: set[tuple[str | None, str | None]] = set()
+        imported_updated_keys: set[tuple[str | None, str | None]] = set()
 
         if not is_excluded_date:
             previous_values_snapshot = dict(current_values)
@@ -1310,6 +1351,8 @@ async def _compute_rating_update_sweep(
             if effective_ts is None or effective_ts.date() != current_date:
                 break
 
+            key = _canonical_key(row["fumen_sha256"], row["fumen_md5"], sha256_to_md5, md5_to_sha256)
+            previous_value = current_values.get(key, 0.0)
             canonical, changed = _apply_history_row(
                 row,
                 targets_by_key,
@@ -1322,6 +1365,11 @@ async def _compute_rating_update_sweep(
             if changed and canonical is not None:
                 _promote_top_n(canonical, current_values.get(canonical, 0.0), table_cfg.top_n, top_set, top_heap, current_values)
                 day_updated_keys.add(canonical)
+                if abs(current_values.get(canonical, 0.0) - previous_value) > 1e-9:
+                    if is_bmz_imported_event(row.get("client_type"), row.get("options")):
+                        imported_updated_keys.add(canonical)
+                    elif has_imported_events and _is_top_rating_key(canonical, current_values, targets_by_key, table_cfg.top_n):
+                        native_updated_keys.add(canonical)
             row_index += 1
 
         if is_excluded_date:
@@ -1337,6 +1385,7 @@ async def _compute_rating_update_sweep(
             previous_top_keys_snapshot,
             current_top_keys,
         )
+        updated_top_keys -= imported_updated_keys - native_updated_keys
         date_key = current_date.isoformat()
         counts_by_date[date_key] = len(updated_top_keys)
 

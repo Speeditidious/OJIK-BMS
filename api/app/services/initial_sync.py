@@ -2,6 +2,8 @@
 
 from datetime import UTC, datetime, timedelta
 
+from app.utils.client_types import stats_client_type
+
 INITIAL_SYNC_WINDOW_HOURS = 3
 INITIAL_SYNC_SQL_INTERVAL = f"interval '{INITIAL_SYNC_WINDOW_HOURS} hours'"
 
@@ -36,7 +38,7 @@ def is_initial_sync_timestamp(
     if not first_synced_at or not client_type or synced_at is None:
         return False
 
-    cutoff = initial_sync_cutoff(first_synced_at.get(client_type))
+    cutoff = initial_sync_cutoff(first_synced_at.get(stats_client_type(client_type)))
     if cutoff is None:
         return False
 

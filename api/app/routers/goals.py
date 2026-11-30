@@ -25,7 +25,7 @@ from app.models.course import Course
 from app.models.difficulty_table import DifficultyTable, UserFavoriteDifficultyTable
 from app.models.fumen import Fumen, FumenTableEntry
 from app.models.goal import UserGoal
-from app.models.score import UserPlayerStats
+from app.models.score import UserPlayerStats, UserScore
 from app.models.user import User
 from app.schemas import MessageResponse
 from app.services.goal_evaluator import (
@@ -39,6 +39,7 @@ from app.services.ranking_calculator import CLEAR_TYPE_TO_LAMP_NAME
 from app.services.ranking_calculator import _song_rating as _rate_chart
 from app.services.ranking_config import get_effective_dans, get_ranking_config
 from app.services.table_level_order import split_table_level_order
+from app.utils.client_types import BMZ_SCORE_CLIENT_TYPES, eligible_score
 
 router = APIRouter(prefix="/goals", tags=["goals"])
 
@@ -560,7 +561,16 @@ async def _resolve_default_client_type(user_id: uuid.UUID, db: AsyncSession) -> 
         )
         .limit(1)
     )
-    return result.scalars().first()
+    client_type = result.scalars().first()
+    if client_type != "bmz":
+        return client_type
+    rules = await db.execute(
+        select(UserScore.client_type)
+        .where(UserScore.user_id == user_id, UserScore.client_type.in_(BMZ_SCORE_CLIENT_TYPES), eligible_score(UserScore))
+        .order_by(UserScore.synced_at.desc(), UserScore.recorded_at.desc(), UserScore.id.desc())
+        .limit(1)
+    )
+    return rules.scalars().first() or "bmz_beatoraja"
 
 
 # ── Target user resolution ───────────────────────────────────────────────────

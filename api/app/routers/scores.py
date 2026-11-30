@@ -33,6 +33,14 @@ from app.services.score_row_detail import (
     normalize_judgments,
     pick_best_per_client,
 )
+from app.utils.bmz_events import end_of_day, event_score, state_before
+from app.utils.client_types import (
+    eligible_score,
+    is_bmz,
+    score_client_filter,
+    score_event_order_sql,
+    score_event_sort_key,
+)
 
 router = APIRouter(prefix="/scores", tags=["scores"])
 
@@ -68,7 +76,7 @@ def _filter_play_count_only_history_rows(scores: list[UserScore]) -> list[UserSc
     for rows in by_key.values():
         ordered = sorted(
             rows,
-            key=lambda score: (_effective_score_ts(score) is None, _effective_score_ts(score)),
+            key=lambda score: (_effective_score_ts(score) is None, score_event_sort_key(score.recorded_at, score.synced_at, score.options)),
         )
         prev: UserScore | None = None
         for score in ordered:
@@ -82,6 +90,8 @@ def _filter_play_count_only_history_rows(scores: list[UserScore]) -> list[UserSc
 
 def long_note_mode_label(client_type: str, options: dict | None) -> str | None:
     """Return the Beatoraja long-note mode label stored in score options."""
+    if is_bmz(client_type) and isinstance(options, dict):
+        return {"ForceLn": "LN", "ForceCn": "CN", "ForceHcn": "HCN", "ForceHln": "HLN", "AutoLn": "AUTO LN", "AutoCn": "AUTO CN", "AutoHcn": "AUTO HCN"}.get(options.get("ln_policy"))
     if client_type != "beatoraja" or not isinstance(options, dict):
         return None
     raw_mode = options.get("mode")
@@ -164,14 +174,14 @@ async def get_my_scores(
     db: AsyncSession = Depends(get_db),
 ) -> list[UserScoreRead]:
     """Get current user's scores."""
-    query = select(UserScore).where(UserScore.user_id == current_user.id)
+    query = select(UserScore).where(UserScore.user_id == current_user.id, eligible_score(UserScore))
 
     if client_type:
-        query = query.where(UserScore.client_type == client_type)
+        query = query.where(score_client_filter(UserScore.client_type, client_type))
 
     query = query.limit(limit).offset(offset)
     result = await db.execute(query)
-    scores = result.scalars().all()
+    scores = [event_score(row) for row in result.scalars().all()]
 
     return [
         UserScoreRead(
@@ -260,10 +270,10 @@ async def get_scores_for_fumen(
 
     result = await db.execute(
         select(UserScore)
-        .where(UserScore.user_id == target_user.id, *condition)
-        .order_by(func.coalesce(UserScore.recorded_at, UserScore.synced_at).desc().nullslast())
+        .where(UserScore.user_id == target_user.id, eligible_score(UserScore), *condition)
+        .order_by(func.coalesce(UserScore.recorded_at, UserScore.synced_at).desc().nullslast(), score_event_order_sql(UserScore.options).desc())
     )
-    scores = result.scalars().all()
+    scores = [event_score(row) for row in result.scalars().all()]
     scores = _filter_play_count_only_history_rows(scores)
 
     # Fetch first_synced_at for is_first_sync detection
@@ -354,6 +364,7 @@ class CourseRowDetailRecord(BaseModel):
     client_type: str
     judgment_detail: dict | None
     option_label: str | None
+    long_note_mode: str | None = None
 
 
 class CourseStage(BaseModel):
@@ -396,6 +407,7 @@ async def get_course_row_detail(
     score_query = select(UserScore).where(
         UserScore.user_id == target_user.id,
         UserScore.fumen_hash_others == course_hash,
+        eligible_score(UserScore),
     )
     if score_id is not None:
         score_query = score_query.where(UserScore.id == score_id)
@@ -411,7 +423,10 @@ async def get_course_row_detail(
             func.coalesce(UserScore.recorded_at, UserScore.synced_at).cast(Date) <= as_of_date
         )
     score_result = await db.execute(score_query)
-    representatives = pick_best_per_client(score_result.scalars().all())
+    course_scores = score_result.scalars().all()
+    if as_of:
+        course_scores = [state_before(row, end_of_day(as_of_date)) for row in course_scores]
+    representatives = pick_best_per_client(course_scores)
 
     records = [
         CourseRowDetailRecord(
@@ -419,6 +434,7 @@ async def get_course_row_detail(
             client_type=score.client_type,
             judgment_detail=normalize_judgments(score.client_type, score.judgments),
             option_label=course_option_label(score.client_type, score.options),
+            long_note_mode=long_note_mode_label(score.client_type, score.options),
         )
         for score in representatives
     ]
@@ -538,6 +554,7 @@ async def get_score_row_detail(
             UserScore.id == score_id,
             UserScore.user_id == target_user.id,
             UserScore.fumen_hash_others.is_(None),
+            eligible_score(UserScore),
         )
     )
     score = score_result.scalar_one_or_none()
@@ -617,6 +634,7 @@ async def get_fumen_row_detail(
     base_condition = (
         UserScore.user_id == target_user.id,
         UserScore.fumen_hash_others.is_(None),
+        eligible_score(UserScore),
         or_(*identity_conditions),
     )
 
@@ -637,6 +655,8 @@ async def get_fumen_row_detail(
 
     result = await db.execute(query)
     all_scores = result.scalars().all()
+    if as_of:
+        all_scores = [state_before(row, end_of_day(as_of_date)) for row in all_scores]
     all_scores = _filter_play_count_only_history_rows(all_scores)
 
     # 5. Pick best representative per client
@@ -673,11 +693,12 @@ async def get_score_for_song(
             UserScore.user_id == current_user.id,
             UserScore.fumen_sha256 == fumen_sha256,
             UserScore.fumen_hash_others.is_(None),
+            eligible_score(UserScore),
         )
-        .order_by(UserScore.recorded_at.desc().nullslast())
+        .order_by(UserScore.recorded_at.desc().nullslast(), score_event_order_sql(UserScore.options).desc())
     )
     if client_type:
-        query = query.where(UserScore.client_type == client_type)
+        query = query.where(score_client_filter(UserScore.client_type, client_type))
 
     result = await db.execute(query)
     all_rows = result.scalars().all()

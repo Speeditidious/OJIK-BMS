@@ -58,9 +58,10 @@ import { displayClearType } from "@/lib/clear-type-display";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { DifficultyTable, DifficultyTableDetail, FumenListItem, FumenSearchField, TableFumen } from "@/types";
+import { usePlaySummary } from "@/hooks/use-analysis";
+import { ClientTypeButtons } from "@/components/common/ClientTypeButtons";
+import { clientDisplayLabel, isBmzRule, shouldShowBmz } from "@/lib/client-types";
 
-const CLIENT_TYPES = ["lr2", "beatoraja"] as const;
-const CLIENT_LABELS: Record<string, string> = { lr2: "LR2", beatoraja: "Beatoraja" };
 
 type ChartScope = "rating" | "table" | "all";
 type CourseScope = "supported" | "table" | "all";
@@ -2154,6 +2155,8 @@ function CourseAdjustPanel({
   onContinue: () => void;
 }) {
   const { t } = useTranslation();
+  const bmzSummary = usePlaySummary("all");
+  const showBmz = shouldShowBmz(bmzSummary.data) || isBmzRule(clientType);
   const currentClear = baseline?.clear_type ?? 0;
   const adjustedClear = value.clearType;
   const target = courseAdjustTarget(value, baseline);
@@ -2203,23 +2206,7 @@ function CourseAdjustPanel({
           <span className="text-caption font-semibold text-primary">
             {t("ranking.detail.calculator.adjusted")}
           </span>
-          <div className="ml-auto flex items-center gap-1">
-            {CLIENT_TYPES.map((ct) => (
-              <button
-                key={ct}
-                type="button"
-                onClick={() => onClientTypeChange(ct)}
-                className={cn(
-                  "rounded-md border px-2 py-1 text-caption font-semibold transition-colors",
-                  clientType === ct
-                    ? "border-primary bg-primary/10 text-primary"
-                    : "border-border bg-card text-muted-foreground hover:border-primary/50",
-                )}
-              >
-                {CLIENT_LABELS[ct]}
-              </button>
-            ))}
-          </div>
+          <ClientTypeButtons value={clientType} onChange={onClientTypeChange} showBmz={showBmz} />
         </div>
         <CourseGoalColumnHeader t={t} />
         <div className={cn("grid items-stretch", COURSE_GOAL_GRID_TEMPLATE, CLEAR_ROW_STATIC_CLASS[adjustedClear] ?? "")}>
@@ -2407,7 +2394,7 @@ function ConfirmStep({
           <Skeleton className="h-24 w-full" />
         ) : (
           <>
-            <InfoRow label={t("goals.setup.clientType")} value={CLIENT_LABELS[clientType] ?? clientType} />
+            <InfoRow label={t("goals.setup.clientType")} value={clientDisplayLabel(clientType)} />
             {target.clearType != null && (
               <MetricRow
                 label={t("common.fields.clear")}

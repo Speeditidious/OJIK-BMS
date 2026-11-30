@@ -1,6 +1,8 @@
 import { useCallback, useMemo } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { normalizeClearTypeVisibility } from "@/lib/client-types-core.mjs";
+import { isBmzRule, type BmzRuleType } from "@/lib/client-types";
 import { mergeDayStatSheetPrefs } from "@/lib/day-stat-sheet-preferences-core.mjs";
 import { useAuthStore } from "@/stores/auth";
 
@@ -69,7 +71,7 @@ export const HIDEABLE_CLEAR_TYPES = [9, 8, 7, 6, 5, 4, 3, 2, 1] as const;
 /** Clear types not present in LR2. Excluded from the LR2 bucket UI. */
 export const LR2_MISSING_CLEAR_TYPES: ReadonlySet<number> = new Set([2, 6]);
 
-export type ClientVisibilityKey = "all" | "lr2" | "beatoraja";
+export type ClientVisibilityKey = "all" | "lr2" | "beatoraja" | "bmz";
 export type VisibilityMap = Record<string, boolean>;
 export type ClearTypeVisibilityMode = "global" | "per_client";
 
@@ -79,48 +81,10 @@ export interface ClearTypeVisibilityPrefs {
   all: VisibilityMap;
   lr2: VisibilityMap;
   beatoraja: VisibilityMap;
+  bmz: VisibilityMap;
 }
 
-const EMPTY_VISIBILITY_PREFS: ClearTypeVisibilityPrefs = {
-  mode: "global",
-  global: {},
-  all: {},
-  lr2: {},
-  beatoraja: {},
-};
-
-export function normalizeClearTypeVisibility(raw: unknown): ClearTypeVisibilityPrefs {
-  if (!raw || typeof raw !== "object") return { ...EMPTY_VISIBILITY_PREFS };
-  const obj = raw as Record<string, unknown>;
-
-  // Old flat format: all values are boolean → treat as legacy single-set visibility
-  const isLegacy =
-    !("mode" in obj) &&
-    Object.values(obj).every((v) => typeof v === "boolean");
-  if (isLegacy) {
-    const legacy = obj as VisibilityMap;
-    return {
-      mode: "global",
-      global: { ...legacy },
-      all: {},
-      lr2: {},
-      beatoraja: {},
-    };
-  }
-
-  const mode: ClearTypeVisibilityMode = obj.mode === "per_client" ? "per_client" : "global";
-  const pick = (k: string): VisibilityMap => {
-    const v = obj[k];
-    return v && typeof v === "object" ? (v as VisibilityMap) : {};
-  };
-  return {
-    mode,
-    global: pick("global"),
-    all: pick("all"),
-    lr2: pick("lr2"),
-    beatoraja: pick("beatoraja"),
-  };
-}
+export { normalizeClearTypeVisibility };
 
 export function useClearTypeVisibility(
   clientKey: ClientVisibilityKey = "all",
@@ -504,6 +468,50 @@ export function useUpdateDayStatSheetPrefs() {
       );
       queryClient.setQueryData(key, (old: { preferences: Record<string, unknown> } | undefined) => ({
         preferences: { ...(old?.preferences ?? {}), day_sheet_prefs: daySheetPrefs },
+      }));
+      return { previous };
+    },
+    onError: (_err, _vars, context) => {
+      if (context?.previous !== undefined) queryClient.setQueryData(key, context.previous);
+    },
+    onSuccess: (data) => {
+      queryClient.setQueryData(key, data);
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard BMZ rule preference
+// ---------------------------------------------------------------------------
+
+/** Saved BMZ rule (last explicitly clicked rule pill). Null for non-owners or when unset. */
+export function useDashboardBmzRulePref(enabled = true): BmzRuleType | null {
+  const { isInitialized, user } = useAuthStore();
+  const { data } = useQuery({
+    queryKey: prefsQueryKey(user?.id),
+    queryFn: () => api.get<{ preferences: Record<string, unknown> }>("/users/me/preferences"),
+    staleTime: 10 * 60 * 1000,
+    enabled: enabled && isInitialized && !!user,
+  });
+  const raw = enabled ? data?.preferences?.dashboard_bmz_rule : null;
+  return isBmzRule(typeof raw === "string" ? raw : null) ? (raw as BmzRuleType) : null;
+}
+
+/** Persist the last explicitly selected BMZ rule into user preferences. */
+export function useUpdateDashboardBmzRulePref() {
+  const queryClient = useQueryClient();
+  const { user } = useAuthStore();
+  const key = prefsQueryKey(user?.id);
+  return useMutation({
+    mutationFn: (rule: BmzRuleType) =>
+      api.patch<{ preferences: Record<string, unknown> }>("/users/me/preferences", {
+        preferences: { dashboard_bmz_rule: rule },
+      }),
+    onMutate: async (rule) => {
+      await queryClient.cancelQueries({ queryKey: key });
+      const previous = queryClient.getQueryData<{ preferences: Record<string, unknown> }>(key);
+      queryClient.setQueryData(key, (old: { preferences: Record<string, unknown> } | undefined) => ({
+        preferences: { ...(old?.preferences ?? {}), dashboard_bmz_rule: rule },
       }));
       return { previous };
     },

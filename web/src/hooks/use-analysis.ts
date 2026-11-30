@@ -3,6 +3,7 @@ import { api } from "@/lib/api";
 import { useLevelDisplayPrefs } from "@/hooks/use-preferences";
 import type { RatingBreakdownResponse } from "@/lib/ranking-types";
 import type { ScoreUpdatesResponse } from "@/types";
+import type { BmzRuleType } from "@/lib/client-types";
 
 export interface PlaySummary {
   total_scores: number;
@@ -11,6 +12,8 @@ export interface PlaySummary {
   total_notes_hit: number;
   last_synced_at: string | null;
   first_synced_by_client: Record<string, string | null>;
+  /** Per-rule BMZ record counts keyed by exact `bmz_*` value (only present for BMZ users). */
+  bmz_rule_counts?: Partial<Record<BmzRuleType, number>> | null;
   has_player_stats: boolean;
 }
 
@@ -195,7 +198,11 @@ export interface TableClearDistribution {
   is_current_snapshot?: boolean;
 }
 
-export type ClientTypeFilter = "all" | "lr2" | "beatoraja";
+/** Exact client filter. `bmz_*` values are sent to the server unchanged and never mapped to "all". */
+export type ClientTypeFilter = "all" | "lr2" | "beatoraja" | BmzRuleType;
+
+/** Client filter for series queries; "bmz" aggregates all three BMZ rules (calendar series only). */
+export type ClientQueryType = ClientTypeFilter | "bmz";
 
 export function usePlaySummary(clientType: ClientTypeFilter = "all", userId?: string, enabled: boolean = true) {
   return useQuery({
@@ -214,7 +221,7 @@ export function usePlaySummary(clientType: ClientTypeFilter = "all", userId?: st
 
 export function useActivityHeatmap(
   year: number = 0,
-  clientType: ClientTypeFilter = "all",
+  clientType: ClientQueryType = "all",
   userId?: string,
   enabled: boolean = true,
 ) {

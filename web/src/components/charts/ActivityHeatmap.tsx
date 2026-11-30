@@ -3,6 +3,7 @@
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { HeatmapDay, ClientTypeFilter, CourseActivityItem } from "@/hooks/use-analysis";
+import { clientDisplayLabel, firstSyncFamilyVisible, type ClientFamily, type FirstSyncDates } from "@/lib/client-types";
 import {
   Tooltip,
   TooltipContent,
@@ -13,7 +14,7 @@ import {
 interface ActivityHeatmapProps {
   data: HeatmapDay[];
   year: number;
-  firstSyncDates?: { lr2?: string; beatoraja?: string };
+  firstSyncDates?: FirstSyncDates;
   clientType?: ClientTypeFilter;
   courseData?: CourseActivityItem[];
   viewMode?: "updates" | "plays" | "new_plays" | "rating_updates";
@@ -84,16 +85,19 @@ export function ActivityHeatmap({ data, year, firstSyncDates, clientType, course
     return map;
   }, [courseData]);
 
-  const firstSyncMap = useMemo<Record<string, Array<"lr2" | "beatoraja">>>(() => {
-    const map: Record<string, Array<"lr2" | "beatoraja">> = {};
-    if (firstSyncDates?.lr2 && clientType !== "beatoraja") {
-      map[firstSyncDates.lr2] = [...(map[firstSyncDates.lr2] ?? []), "lr2"];
-    }
-    if (firstSyncDates?.beatoraja && clientType !== "lr2") {
-      map[firstSyncDates.beatoraja] = [...(map[firstSyncDates.beatoraja] ?? []), "beatoraja"];
+  const firstSyncMap = useMemo<Record<string, ClientFamily[]>>(() => {
+    const map: Record<string, ClientFamily[]> = {};
+    for (const family of ["lr2", "beatoraja", "bmz"] as const) {
+      const date = firstSyncDates?.[family];
+      if (date && firstSyncFamilyVisible(clientType ?? "all", family)) {
+        map[date] = [...(map[date] ?? []), family];
+      }
     }
     return map;
   }, [firstSyncDates, clientType]);
+
+  // Every client family shares the accent colour for first-sync cells; tooltips name the families.
+  const hasFirstSyncMarker = Object.keys(firstSyncMap).length > 0;
 
   const { monthGroups, maxValue } = useMemo(() => {
     const updatesMap: Record<string, number> = {};
@@ -230,7 +234,7 @@ export function ActivityHeatmap({ data, year, firstSyncDates, clientType, course
                               : getIntensityClass(activeVal, maxValue, viewMode)
                           }`;
                           const syncLabel = isFirstSync
-                            ? syncClients.map((c) => (c === "lr2" ? "LR2" : "Beatoraja")).join(" + ") + " " + t("dashboard.activity.firstSync")
+                            ? syncClients.map((c) => clientDisplayLabel(c)).join(" + ") + " " + t("dashboard.activity.firstSync")
                             : null;
 
                           return (
@@ -317,7 +321,7 @@ export function ActivityHeatmap({ data, year, firstSyncDates, clientType, course
             ))}
             <span>More</span>
           </div>
-          {Object.keys(firstSyncMap).length > 0 && (
+          {hasFirstSyncMarker && (
             <div className="flex items-center gap-1">
               <div className="w-3 h-3 rounded-[2px] bg-accent border border-accent" />
               <span>{t("dashboard.activity.firstSync")}</span>

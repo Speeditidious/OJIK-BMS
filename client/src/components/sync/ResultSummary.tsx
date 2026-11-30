@@ -3,8 +3,11 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { formatNumber, formatRelativeTime } from "../../lib/format";
-import type { SyncResult } from "../../types";
+import type { ClientType, SyncResult } from "../../types";
 import { Button } from "../primitives/Button";
+
+const CLIENT_LABEL: Record<ClientType, string> = { lr2: "LR2", beatoraja: "beatoraja", bmz: "BMZ" };
+const CLIENT_ORDER: ClientType[] = ["lr2", "beatoraja", "bmz"];
 
 export interface ResultSummaryProps {
   result: SyncResult | null;
@@ -24,6 +27,10 @@ export function ResultSummary({ result, onOpenResultUrl, onJumpToLog }: ResultSu
   if (!result) return null;
 
   const errorCount = result.errors.filter((e) => e.level !== "warn").length;
+  const perClient = CLIENT_ORDER.flatMap((client) => {
+    const entry = result.per_client?.[client];
+    return entry ? [{ client, entry }] : [];
+  });
   const resultUrl = result.result_url ?? "https://www.ojikbms.kr/dashboard";
 
   return (
@@ -68,13 +75,29 @@ export function ResultSummary({ result, onOpenResultUrl, onJumpToLog }: ResultSu
             </div>
           </div>
 
+          {perClient.length > 0 ? (
+            <ul className="result-per-client" aria-label={t("client.sync.result.perClientAria")}>
+              {perClient.map(({ client, entry }) => (
+                <li key={client}>
+                  <span className="result-per-client-name">
+                    {t("client.sync.result.perClient", {
+                      client: CLIENT_LABEL[client],
+                      inserted: formatNumber(entry.inserted),
+                      improved: formatNumber(entry.improved),
+                    })}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+
           {errorCount > 0 ? (
             <div className="result-extra">
               <strong style={{ color: "var(--danger)" }}>{t("client.sync.result.errors")} {formatNumber(errorCount)}</strong>
               <ul>
                 {result.errors.slice(0, 5).map((err, idx) => (
                   <li key={idx}>
-                    {err.client ? `[${err.client}] ` : ""}
+                    {err.client ? `[${CLIENT_LABEL[err.client] ?? err.client}] ` : ""}
                     {err.message}
                   </li>
                 ))}

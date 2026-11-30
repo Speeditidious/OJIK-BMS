@@ -10,6 +10,7 @@ import { ProfileInfoCard } from "@/components/profile/ProfileInfoCard";
 import { AboutMeCard } from "@/components/profile/AboutMeCard";
 import { useActivityHeatmap, usePlaySummary } from "@/hooks/use-analysis";
 import { useUserProfile } from "@/hooks/use-user-profile";
+import { firstSyncDatesFrom } from "@/lib/client-types";
 import { useAuthStore } from "@/stores/auth";
 import { getInitialBrowserPathname, restoreInitialBrowserUrlIfNeeded } from "@/lib/static-route";
 
@@ -28,14 +29,10 @@ function UserProfileContent({ userId }: { userId: string }) {
     () => Object.fromEntries((heatmapData?.data ?? []).map((day) => [day.date, day.rating_updates ?? 0])),
     [heatmapData?.data],
   );
-  const firstSyncDates = useMemo(() => {
-    const map = summaryData?.first_synced_by_client;
-    if (!map) return undefined;
-    return {
-      lr2: map.lr2 ? map.lr2.slice(0, 10) : undefined,
-      beatoraja: map.beatoraja ? map.beatoraja.slice(0, 10) : undefined,
-    };
-  }, [summaryData]);
+  const firstSyncDates = useMemo(
+    () => firstSyncDatesFrom(summaryData?.first_synced_by_client),
+    [summaryData],
+  );
 
   if (isLoading) {
     return (

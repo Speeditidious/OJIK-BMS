@@ -77,6 +77,8 @@ pub struct SyncResponse {
     #[serde(default)]
     pub metadata_updated: i64,
     #[serde(default)]
+    pub has_event_metadata_changes: bool,
+    #[serde(default)]
     pub errors: Vec<String>,
     #[serde(default)]
     pub debug_updates: Vec<serde_json::Value>,
@@ -94,6 +96,8 @@ pub struct KnownHashes {
     pub partial_md5: Vec<String>,
     #[serde(default)]
     pub keymode_missing_md5: Vec<String>,
+    #[serde(default)]
+    pub bpm_min_missing_md5: Vec<String>,
 }
 
 #[derive(Clone)]

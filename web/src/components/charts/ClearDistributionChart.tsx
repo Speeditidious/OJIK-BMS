@@ -12,6 +12,7 @@ import {
 } from "recharts";
 import { GradeDistributionItem } from "@/hooks/use-analysis";
 import { useChartWidth } from "@/hooks/use-chart-size";
+import { judgmentFamily } from "@/lib/client-types";
 
 // Internal clear type system (numeric order = quality order):
 // 0=NO PLAY, 1=FAILED, 2=ASSIST, 3=EASY, 4=NORMAL, 5=HARD, 6=EXHARD, 7=FC, 8=PERFECT, 9=MAX
@@ -50,7 +51,7 @@ export const CLEAR_TYPE_COLORS: Record<number, string> = {
 
 interface ClearDistributionChartProps {
   data: GradeDistributionItem[];
-  clientType?: string; // "lr2" | "beatoraja" — used to resolve ambiguous labels
+  clientType?: string; // "lr2" | "beatoraja" | "bmz_*" — used to resolve ambiguous labels
   getDisplayClearType?: (ct: number) => number;
 }
 
@@ -61,9 +62,9 @@ export function ClearDistributionChart({ data, clientType, getDisplayClearType }
 
   const labelMap = useMemo(
     () =>
-      clientType === "lr2"
+      judgmentFamily(clientType) === "lr2"
         ? LR2_CLEAR_TYPE_LABELS
-        : clientType === "beatoraja"
+        : judgmentFamily(clientType) === "beatoraja"
         ? BEATORAJA_CLEAR_TYPE_LABELS
         : CLEAR_TYPE_LABELS,
     [clientType]

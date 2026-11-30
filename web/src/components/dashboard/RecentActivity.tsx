@@ -1,5 +1,7 @@
 "use client";
 
+import { cn } from "@/lib/utils";
+import { clientDisplayLabel, isBmzClient, isFirstSyncDate, judgmentFamily, visibleFirstSyncDates, type FirstSyncDates } from "@/lib/client-types";
 import { useState, memo } from "react";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, ChevronUp, ChevronRight } from "lucide-react";
@@ -40,8 +42,9 @@ export const CLEAR_BADGE_STYLE: Record<number, React.CSSProperties> = {
 };
 
 function getClientLabels(clientType: string) {
-  if (clientType === "lr2") return LR2_CLEAR_TYPE_LABELS;
-  if (clientType === "beatoraja") return BEATORAJA_CLEAR_TYPE_LABELS;
+  const family = judgmentFamily(clientType);
+  if (family === "lr2") return LR2_CLEAR_TYPE_LABELS;
+  if (family === "beatoraja") return BEATORAJA_CLEAR_TYPE_LABELS;
   return CLEAR_TYPE_LABELS;
 }
 
@@ -181,7 +184,7 @@ export const UpdateRow = memo(function UpdateRow({ u }: { u: RecentUpdate }) {
 
         <div className="flex flex-col items-end gap-1 shrink-0">
           <div className="flex items-center gap-1">
-            <span className="text-caption text-muted-foreground uppercase">{u.client_type}</span>
+            <span className={cn("text-caption text-muted-foreground", !isBmzClient(u.client_type) && "uppercase")}>{clientDisplayLabel(u.client_type)}</span>
             {expanded ? (
               <ChevronUp className="h-3 w-3 text-muted-foreground" />
             ) : (
@@ -254,16 +257,17 @@ interface Props {
   clientType?: ClientTypeFilter;
   heatmapData?: HeatmapDay[];
   ratingUpdatesByDate?: Record<string, number>;
-  firstSyncDates?: { lr2?: string; beatoraja?: string };
+  firstSyncDates?: FirstSyncDates;
   onDayClick?: (dateStr: string) => void;
   emptyMessage?: string;
   userId?: string;
 }
 
 export function RecentActivity({
+  clientType,
   heatmapData = [],
   ratingUpdatesByDate = {},
-  firstSyncDates,
+  firstSyncDates: allFirstSyncDates,
   onDayClick,
   emptyMessage,
   userId,
@@ -271,10 +275,12 @@ export function RecentActivity({
   const { t, i18n } = useTranslation();
   const dateLocale = localeFromLanguage(i18n.language);
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  // Only first-sync dates of the selected client family hide rating updates.
+  const firstSyncDates = visibleFirstSyncDates(clientType, allFirstSyncDates);
 
   const allDays = heatmapData
     .filter((d) => {
-      const isFirstSync = firstSyncDates?.lr2 === d.date || firstSyncDates?.beatoraja === d.date;
+      const isFirstSync = isFirstSyncDate(firstSyncDates, d.date);
       const ratingCount = isFirstSync ? 0 : (ratingUpdatesByDate[d.date] ?? 0);
       return d.updates > 0 || (d.new_plays ?? 0) > 0 || d.plays > 0 || ratingCount > 0;
     })
@@ -331,7 +337,7 @@ export function RecentActivity({
                       {t("dashboard.activity.newPlays", { count: day.new_plays })}
                     </span>
                   )}
-                  {(ratingUpdatesByDate[day.date] ?? 0) > 0 && !(firstSyncDates?.lr2 === day.date || firstSyncDates?.beatoraja === day.date) && (
+                  {(ratingUpdatesByDate[day.date] ?? 0) > 0 && !isFirstSyncDate(firstSyncDates, day.date) && (
                     <span
                       className="text-caption bg-muted rounded px-1.5 py-0.5"
                       style={{ color: "hsl(var(--chart-rating))" }}

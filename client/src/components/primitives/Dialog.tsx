@@ -3,12 +3,15 @@ import { useEffect, useRef } from "react";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
+import { findInitialFocusTarget } from "../../lib/dialog-focus-core.js";
+
 export function Dialog({
   open,
   title,
   onClose,
   closeOnBackdrop = true,
   dismissable = true,
+  initialFocusSelector,
   footer,
   children,
 }: {
@@ -17,11 +20,16 @@ export function Dialog({
   onClose?: () => void;
   closeOnBackdrop?: boolean;
   dismissable?: boolean;
+  /** CSS selector (inside the dialog) of the element to focus on open; defaults to the first control. */
+  initialFocusSelector?: string;
   footer?: ReactNode;
   children: ReactNode;
 }) {
   const { t } = useTranslation();
   const dialogRef = useRef<HTMLDivElement>(null);
+  // Keep the latest handler without re-running the focus effect on every parent render.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const previouslyFocused = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -31,7 +39,7 @@ export function Dialog({
     function handleKey(event: KeyboardEvent) {
       if (event.key === "Escape" && dismissable) {
         event.preventDefault();
-        onClose?.();
+        onCloseRef.current?.();
       }
       if (event.key === "Tab" && dialogRef.current) {
         const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
@@ -52,9 +60,7 @@ export function Dialog({
 
     document.addEventListener("keydown", handleKey);
     const id = window.setTimeout(() => {
-      const first = dialogRef.current?.querySelector<HTMLElement>(
-        'button:not([tabindex="-1"]), [href], input, select, textarea',
-      );
+      const first = findInitialFocusTarget(dialogRef.current, initialFocusSelector);
       first?.focus();
     }, 30);
 
@@ -63,7 +69,7 @@ export function Dialog({
       window.clearTimeout(id);
       previouslyFocused.current?.focus?.();
     };
-  }, [open, onClose, dismissable]);
+  }, [open, dismissable, initialFocusSelector]);
 
   if (!open) return null;
 

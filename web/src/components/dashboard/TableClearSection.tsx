@@ -7,7 +7,7 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { X, Search, FileSpreadsheet, Settings2 } from "lucide-react";
 import { useUserFavoriteTables, type DifficultyTableItem } from "@/hooks/use-tables";
-import { useTableClearDistribution, useCalendarActivityDots, TableClearSong, type TableClearLevel } from "@/hooks/use-analysis";
+import { useTableClearDistribution, useCalendarActivityDots, TableClearSong, type ClientTypeFilter, type TableClearLevel } from "@/hooks/use-analysis";
 import { SnapshotDatePicker } from "@/components/dashboard/SnapshotDatePicker";
 import { type ClientVisibilityKey } from "@/hooks/use-preferences";
 import { useDashboardClearVisibility, type ClearVisibilitySource } from "@/hooks/use-dashboard-clear-visibility";
@@ -38,10 +38,12 @@ import { formatRatePercent } from "@/lib/rate-format";
 import { songHref } from "@/lib/song-href";
 import { shouldToggleFumenRow } from "@/lib/fumen-row-toggle-core.mjs";
 import { getInitialBrowserSearch } from "@/lib/static-route";
+import { isBmzClient, judgmentFamily, visibilityKeyFor } from "@/lib/client-types";
 
 function getClearLabel(clientType: string | null, clearType: number): string {
-  if (clientType === "lr2") return LR2_CLEAR_TYPE_LABELS[clearType] ?? String(clearType);
-  if (clientType === "beatoraja") return BEATORAJA_CLEAR_TYPE_LABELS[clearType] ?? String(clearType);
+  const family = judgmentFamily(clientType);
+  if (family === "lr2") return LR2_CLEAR_TYPE_LABELS[clearType] ?? String(clearType);
+  if (family === "beatoraja") return BEATORAJA_CLEAR_TYPE_LABELS[clearType] ?? String(clearType);
   return CLEAR_TYPE_LABELS[clearType] ?? String(clearType);
 }
 
@@ -396,7 +398,7 @@ const SongTable = React.memo(function SongTable({
                 score: song.ex_score ?? "",
                 plays: song.play_count ?? "",
                 option: arrangementName ? (ARRANGEMENT_KANJI[arrangementName] ?? arrangementName) : "",
-                env: song.source_client ?? song.client_type ?? "",
+                env: song.source_client ?? (isBmzClient(song.client_type) ? "BMZ" : song.client_type) ?? "",
               };
             });
             exportToExcel(data, columns, `table_clear_${new Date().toISOString().slice(0, 10)}`);
@@ -719,8 +721,7 @@ export function TableClearSection({
 }: TableClearSectionProps) {
   const { t } = useTranslation();
   // clientType undefined = combined view → visibility bucket is "all"
-  const clientKey: ClientVisibilityKey =
-    clientType === "lr2" ? "lr2" : clientType === "beatoraja" ? "beatoraja" : "all";
+  const clientKey: ClientVisibilityKey = visibilityKeyFor(clientType);
   const { hiddenTypes, getDisplayClearType } = useDashboardClearVisibility(
     userId,
     clientKey,
@@ -783,7 +784,7 @@ export function TableClearSection({
   const activityDotsQuery = useCalendarActivityDots(
     visibleCalendarFrom,
     visibleCalendarTo,
-    clientType === "lr2" || clientType === "beatoraja" ? (clientType as "lr2" | "beatoraja") : "all",
+    (clientType ?? "all") as ClientTypeFilter,
     userId,
     !!visibleCalendarFrom && !!visibleCalendarTo,
   );

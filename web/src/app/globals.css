@@ -50,6 +50,8 @@
     --clear-easy:    120 58% 76%;   /* green       — EASY CLEAR */
     --clear-assist:  274 58% 76%;   /* purple      — ASSIST EASY */
     --clear-failed:  0   0%  55%;   /* neutral gray — FAILED */
+
+    /* BMZ client marker — first-sync markers and legend swatch only */
     --clear-no-play: 220 10% 86%;   /* light muted gray — NO PLAY (light mode) */
     --clear-perfect: 78  65% 72%;   /* lime        — PERFECT */
     --clear-max:     330 65% 78%;   /* pink        — MAX */
@@ -126,6 +128,8 @@
     --clear-easy:    120 58% 76%;   /* pastel green            — EASY CLEAR (internal 3) */
     --clear-assist:  274 58% 76%;   /* pastel purple           — ASSIST EASY (internal 2) */
     --clear-failed:  0   0%  55%;   /* neutral gray            — FAILED (internal 1) */
+
+    /* BMZ client marker — first-sync markers and legend swatch only */
     --clear-no-play: 220 15% 25%;   /* dim surface             — NO PLAY (internal 0) */
     --clear-perfect: 78  65% 72%;   /* lime                    — PERFECT (internal 8) */
     --clear-max:     330 65% 78%;   /* pink                    — MAX (internal 9) */

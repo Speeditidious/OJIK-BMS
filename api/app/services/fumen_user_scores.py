@@ -21,6 +21,7 @@ from app.services.client_aggregation import (
     PerClientBest,
     aggregate_source_client,
 )
+from app.utils.client_types import eligible_score
 
 FumenKey = uuid.UUID
 
@@ -84,6 +85,7 @@ async def fetch_user_score_map(
         select(UserScore).where(
             UserScore.user_id == user_id,
             UserScore.fumen_id.in_(fumen_ids),
+            eligible_score(UserScore),
         ).order_by(UserScore.recorded_at.desc().nullslast())
     )
     score_rows = score_rows_result.scalars().all()
@@ -113,7 +115,7 @@ async def fetch_user_score_map(
         if s.min_bp is not None and (entry["min_bp"] is None or s.min_bp < entry["min_bp"]):
             entry["min_bp"] = s.min_bp
         if s.play_count is not None:
-            entry["play_count"] = (entry["play_count"] or 0) + s.play_count
+            entry["play_count"] = max(entry["play_count"] or 0, s.play_count)
 
     score_map: dict[FumenKey, TableFumenScore] = {}
     for key, per_client in per_fumen_client.items():
@@ -133,7 +135,7 @@ async def fetch_user_score_map(
                 raw["rank"] = entry["rank"]
             if entry["min_bp"] is not None and (raw["min_bp"] is None or entry["min_bp"] < raw["min_bp"]):
                 raw["min_bp"] = entry["min_bp"]
-            raw["play_count"] = (raw["play_count"] or 0) + (entry["play_count"] or 0)
+            raw["play_count"] = max(raw["play_count"] or 0, entry["play_count"] or 0)
             _ = client_label  # used implicitly via raw["best_client_type"]
 
         source_client, source_client_detail = aggregate_source_client(

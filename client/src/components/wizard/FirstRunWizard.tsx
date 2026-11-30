@@ -8,9 +8,9 @@ import { LanguageSegmented } from "../language/LanguageSegmented";
 import { Button } from "../primitives/Button";
 import { SourceCard } from "../source/SourceCard";
 
-type StepId = "welcome" | "login" | "lr2" | "beatoraja" | "ready";
+type StepId = "welcome" | "login" | "lr2" | "beatoraja" | "bmz" | "ready";
 
-const STEPS: StepId[] = ["welcome", "login", "lr2", "beatoraja", "ready"];
+const STEPS: StepId[] = ["welcome", "login", "lr2", "beatoraja", "bmz", "ready"];
 
 export interface FirstRunWizardProps {
   config: ClientConfig;
@@ -153,6 +153,25 @@ export function FirstRunWizard({
               <div className="wizard-card-content">
                 <SourceCard
                   client="beatoraja"
+                  config={config}
+                  onUpdate={onUpdateConfig}
+                  onPickError={onPickError}
+                />
+              </div>
+              <WizardActions onPrev={goPrev} onNext={goNext} onSkip={goNext} />
+            </>
+          ) : null}
+
+          {step === "bmz" ? (
+            <>
+              <div className="wizard-card-eyebrow">{t("client.wizard.bmz.eyebrow")}</div>
+              <div className="wizard-card-title">{t("client.wizard.bmz.title")}</div>
+              <p className="wizard-card-body">
+                {t("client.wizard.bmz.body")}
+              </p>
+              <div className="wizard-card-content">
+                <SourceCard
+                  client="bmz"
                   config={config}
                   onUpdate={onUpdateConfig}
                   onPickError={onPickError}

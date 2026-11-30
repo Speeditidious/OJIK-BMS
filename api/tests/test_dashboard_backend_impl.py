@@ -1059,6 +1059,9 @@ async def test_aggregated_rating_update_rows_return_pending_without_legacy_fallb
         raise AssertionError("stale overview must not run legacy rating-update sweep")
 
     monkeypatch.setattr("app.routers.analysis.has_fresh_user_rating_derived_data", fake_has_fresh)
+    async def no_bmz_imports(*_args):
+        return False
+    monkeypatch.setattr("app.routers.analysis.has_bmz_scores", no_bmz_imports)
     monkeypatch.setattr("app.routers.analysis.compute_rating_updates_aggregated", forbidden_legacy)
 
     rows, pending = await _fetch_aggregated_rating_update_rows(

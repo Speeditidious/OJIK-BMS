@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::commands::auth::{self as auth_cmd, AuthStatus};
 use crate::domain::auth as auth_domain;
 use crate::domain::sync_api::{ApiClient, PlayerStats, ScoreItem};
-use crate::domain::{beatoraja, config, fumen_detail, lr2};
+use crate::domain::{beatoraja, bmz, config, fumen_detail, lr2};
 use crate::logging::{EnvironmentSnapshot, PathChecks};
 
 const SCORE_BATCH_SIZE: usize = 500;
@@ -97,6 +97,14 @@ impl SyncText {
             SyncLanguage::Ko => "LR2 플레이 기록",
             SyncLanguage::En => "LR2 play records",
             SyncLanguage::Ja => "LR2プレイ記録",
+        }
+    }
+
+    fn bmz_processing(&self) -> &'static str {
+        match self.language {
+            SyncLanguage::Ko => "BMZ score.db 플레이 기록과 통계 처리 중",
+            SyncLanguage::En => "Processing BMZ score.db play records and statistics",
+            SyncLanguage::Ja => "BMZ score.dbのプレイ記録と統計を処理中",
         }
     }
 
@@ -696,6 +704,8 @@ impl SyncRegistry {
 pub struct SyncRequest {
     pub client_filter: String,
     pub full_sync: bool,
+    #[serde(default)]
+    pub bmz_confirm_profile_change: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -781,12 +791,37 @@ struct ClientResult {
     improved: i64,
 }
 
+impl ClientResult {
+    fn record_response(&mut self, response: &crate::domain::sync_api::SyncResponse) {
+        self.inserted += response.inserted_scores;
+        // Match the result card's Updated metric; synced_scores also includes inserts.
+        self.improved += response.metadata_updated;
+    }
+}
+
 #[tauri::command]
 pub fn start_sync(
     app: AppHandle,
     registry: State<'_, SyncRegistry>,
     request: SyncRequest,
 ) -> Result<SyncRunId, String> {
+    if !matches!(
+        request.client_filter.as_str(),
+        "all" | "lr2" | "beatoraja" | "bmz"
+    ) {
+        return Err("Unsupported sync client filter".to_string());
+    }
+    let cfg = config::load(&app).map_err(|error| error.to_string())?;
+    if matches!(request.client_filter.as_str(), "all" | "bmz") {
+        if let Some(path) = cfg
+            .bmz_score_db_path
+            .as_deref()
+            .filter(|path| Path::new(path).is_file())
+        {
+            let identity = bmz::player_uuid(path).map_err(|error| error.to_string())?;
+            confirm_bmz_profile(&cfg, &identity, request.bmz_confirm_profile_change)?;
+        }
+    }
     let sync_run_id = Uuid::new_v4().to_string();
     let cancel_flag = registry.insert(&sync_run_id);
 
@@ -873,6 +908,18 @@ async fn run_sync(
     let api = ApiClient::new(cfg.api_url.clone(), app.clone(), cfg.debug_mode)?;
     let include_lr2 = matches!(request.client_filter.as_str(), "all" | "lr2");
     let include_bea = matches!(request.client_filter.as_str(), "all" | "beatoraja");
+    let include_bmz = matches!(request.client_filter.as_str(), "all" | "bmz");
+    // Plays during upload remain eligible for the next quick sync.
+    let bmz_read_at = now_rfc3339();
+    let mut bmz_checkpoint: Option<(String, i64, i64)> = None;
+    let inferred_library = cfg
+        .bmz_score_db_path
+        .as_deref()
+        .and_then(bmz::inferred_library_path);
+    let bmz_library = cfg
+        .bmz_library_db_path
+        .as_deref()
+        .or(inferred_library.as_deref());
     let mut errors: Vec<SyncErrorEntry> = Vec::new();
 
     log(&app, &sync_run_id, "info", &text.checking_paths());
@@ -964,6 +1011,7 @@ async fn run_sync(
                 &cfg,
                 include_lr2,
                 include_bea,
+                include_bmz,
                 text,
             )
             .await,
@@ -1107,6 +1155,69 @@ async fn run_sync(
 
     check_cancel(&cancel_flag)?;
 
+    if include_bmz {
+        if let Some(path) = cfg.bmz_score_db_path.as_deref() {
+            progress(
+                &app,
+                &sync_run_id,
+                Some("bmz"),
+                "parsing",
+                None,
+                None,
+                text.bmz_processing(),
+            );
+            log(&app, &sync_run_id, "info", text.bmz_processing());
+            let parsed = bmz::parse_scores(path, bmz_library)?;
+            confirm_bmz_profile(
+                &cfg,
+                &parsed.player_uuid,
+                request.bmz_confirm_profile_change,
+            )
+            .map_err(anyhow::Error::msg)?;
+            let profile_changed = cfg
+                .bmz_player_uuid
+                .as_deref()
+                .is_some_and(|old| old != parsed.player_uuid);
+            let scores =
+                if request.full_sync || profile_changed || cfg.bmz_last_history_id.is_none() {
+                    parsed
+                        .scores
+                        .iter()
+                        .chain(&parsed.courses)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                } else {
+                    let synced_at = cfg
+                        .bmz_last_synced_at
+                        .as_deref()
+                        .and_then(|v| {
+                            time::OffsetDateTime::parse(
+                                v,
+                                &time::format_description::well_known::Rfc3339,
+                            )
+                            .ok()
+                        })
+                        .map(|v| v.unix_timestamp())
+                        .unwrap_or(0);
+                    parsed.incremental(
+                        cfg.bmz_last_history_id.unwrap_or(0),
+                        cfg.bmz_last_course_id.unwrap_or(0),
+                        synced_at,
+                    )
+                };
+            let stats = bmz::parse_player_stats(path, bmz_library)?;
+            bmz_checkpoint = Some((
+                parsed.player_uuid,
+                parsed.last_history_id,
+                parsed.last_course_id,
+            ));
+            all_scores.extend(scores);
+            all_player_stats.push(stats);
+        } else if request.client_filter == "bmz" {
+            return Err(anyhow::anyhow!("BMZ score.db path is not configured"));
+        }
+    }
+
     let sync_now_utc_date = time::OffsetDateTime::now_utc().date();
     let (deduped, dedup_groups) =
         dedup_same_day_records(std::mem::take(&mut all_scores), sync_now_utc_date);
@@ -1219,13 +1330,19 @@ async fn run_sync(
     let mut metadata_updated = 0;
     let mut server_errors = Vec::new();
     let mut has_score_changes = false;
-    let chunks = if all_scores.is_empty() {
-        1
-    } else {
-        all_scores.chunks(SCORE_BATCH_SIZE).len()
-    };
+    let mut per_client = all_player_stats
+        .iter()
+        .map(|stats| {
+            (
+                sync_client_type(&stats.client_type).to_string(),
+                ClientResult::default(),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let batches = score_upload_batches(&mut all_scores);
+    let chunks = batches.len().max(1);
 
-    if all_scores.is_empty() {
+    if batches.is_empty() {
         let response = api
             .sync_scores(&[], &all_player_stats, true, has_score_changes)
             .await?;
@@ -1235,23 +1352,34 @@ async fn run_sync(
         metadata_updated += response.metadata_updated;
         server_errors.extend(response.errors);
     } else {
-        for (idx, batch) in all_scores.chunks(SCORE_BATCH_SIZE).enumerate() {
+        for (idx, batch) in batches.into_iter().enumerate() {
             check_cancel(&cancel_flag)?;
             let stats_batch = if idx == 0 {
-                all_player_stats.as_slice()
+                all_player_stats.clone()
+            } else if batch
+                .iter()
+                .any(|score| score.client_type.starts_with("bmz_"))
+            {
+                all_player_stats
+                    .iter()
+                    .filter(|stats| stats.client_type == "bmz")
+                    .cloned()
+                    .collect()
             } else {
-                &[]
+                Vec::new()
             };
             let response = api
-                .sync_scores(batch, stats_batch, idx + 1 == chunks, has_score_changes)
+                .sync_scores(batch, &stats_batch, idx + 1 == chunks, has_score_changes)
                 .await?;
+            let client_result = per_client
+                .entry(sync_client_type(&batch[0].client_type).to_string())
+                .or_default();
+            client_result.record_response(&response);
             inserted += response.inserted_scores;
             synced += response.synced_scores;
             skipped += response.skipped_scores;
             metadata_updated += response.metadata_updated;
-            if response.synced_scores > 0 || response.inserted_scores > 0 {
-                has_score_changes = true;
-            }
+            has_score_changes = score_changes_after_batch(has_score_changes, &response);
             server_errors.extend(response.errors);
             if cfg.debug_mode {
                 log_debug_updates(&app, &sync_run_id, &response.debug_updates, text);
@@ -1268,15 +1396,24 @@ async fn run_sync(
         }
     }
 
+    check_cancel(&cancel_flag)?;
     if inserted > 0 || synced > 0 || !all_player_stats.is_empty() {
-        let mut updated = cfg.clone();
-        updated.last_synced_at = Some(now_rfc3339());
-        let _ = config::save(&app, &updated);
+        config::update(&app, |mut updated| {
+            updated.last_synced_at = Some(now_rfc3339());
+            if server_errors.is_empty() && errors.is_empty() {
+                if let Some((uuid, history_id, course_id)) = bmz_checkpoint {
+                    updated.bmz_player_uuid = Some(uuid);
+                    updated.bmz_last_history_id = Some(history_id);
+                    updated.bmz_last_course_id = Some(course_id);
+                    updated.bmz_last_synced_at = Some(bmz_read_at);
+                }
+            }
+            updated
+        })?;
     }
 
     let improvement_count = api.fetch_today_improvement_count().await.ok().flatten();
     let improved = improvement_count.unwrap_or(synced);
-    let per_client = HashMap::new();
     for error in server_errors {
         log(
             &app,
@@ -1396,6 +1533,7 @@ async fn run_full_detail_sync(
     cfg: &config::ClientConfig,
     include_lr2: bool,
     include_bea: bool,
+    include_bmz: bool,
     text: SyncText,
 ) -> Vec<SyncErrorEntry> {
     let mut errors = Vec::new();
@@ -1446,6 +1584,29 @@ async fn run_full_detail_sync(
                         &text.beatoraja_detail_ready(bea_items.len()),
                     );
                 }
+            }
+        }
+    }
+
+    if include_bmz {
+        let inferred = cfg
+            .bmz_score_db_path
+            .as_deref()
+            .and_then(bmz::inferred_library_path);
+        if let Some(path) = cfg
+            .bmz_library_db_path
+            .as_deref()
+            .or(inferred.as_deref())
+            .filter(|p| Path::new(p).is_file())
+        {
+            match bmz::parse_library(path) {
+                Ok(items) => bea_items.extend(items),
+                Err(error) => errors.push(SyncErrorEntry {
+                    client: Some("bmz".to_string()),
+                    message: text.parsing_error_message("BMZ"),
+                    detail: Some(error.to_string()),
+                    level: "warn".to_string(),
+                }),
             }
         }
     }
@@ -1987,6 +2148,7 @@ struct DedupGroup {
 /// order (HashMap iteration is randomized).
 ///
 /// Items without any fumen identifier pass through unchanged.
+/// BMZ play segments also pass through to keep their identities and baselines.
 /// Items with recorded_at=None use `sync_now_utc_date` as the date key, matching the
 /// synced_at UTC date the server will assign (project convention for LR2 rows).
 fn dedup_same_day_records(
@@ -1998,6 +2160,15 @@ fn dedup_same_day_records(
     let mut passthrough: Vec<ScoreItem> = Vec::new();
 
     for item in items {
+        if item.client_type.starts_with("bmz_")
+            && item
+                .options
+                .as_ref()
+                .is_some_and(|options| options["bmz_import_only"].is_boolean())
+        {
+            passthrough.push(item);
+            continue;
+        }
         let id = item
             .fumen_sha256
             .clone()
@@ -2044,7 +2215,19 @@ fn dedup_same_day_records(
     // "no improvement", which silently drops the bulk of scorelog history.
     // Items without recorded_at sort first (i64::MIN) — they hit the same-day
     // merge path on the server regardless of position.
-    out.sort_by_key(|item| recorded_at_unix_timestamp(&item.recorded_at).unwrap_or(i64::MIN));
+    out.sort_by_key(|item| {
+        (
+            recorded_at_unix_timestamp(&item.recorded_at).unwrap_or(i64::MIN),
+            if item.client_type.starts_with("bmz_") {
+                item.options
+                    .as_ref()
+                    .and_then(|options| options["bmz_event_order"].as_i64())
+                    .unwrap_or(0)
+            } else {
+                0
+            },
+        )
+    });
 
     (out, groups)
 }
@@ -2052,6 +2235,151 @@ fn dedup_same_day_records(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_metadata_changes_carry_across_empty_batches_without_legacy_metadata() {
+        let event_repair = serde_json::from_value::<crate::domain::sync_api::SyncResponse>(
+            serde_json::json!({"synced_scores":0,"inserted_scores":0,"metadata_updated":1,"has_event_metadata_changes":true}),
+        ).unwrap();
+        let legacy_metadata = serde_json::from_value::<crate::domain::sync_api::SyncResponse>(
+            serde_json::json!({"synced_scores":0,"inserted_scores":0,"metadata_updated":1}),
+        )
+        .unwrap();
+        let empty = serde_json::from_value::<crate::domain::sync_api::SyncResponse>(
+            serde_json::json!({"synced_scores":0,"inserted_scores":0}),
+        )
+        .unwrap();
+        let changed = score_changes_after_batch(false, &event_repair);
+        assert!(changed);
+        assert!(score_changes_after_batch(changed, &empty));
+        assert!(!score_changes_after_batch(false, &legacy_metadata));
+        assert!(!score_changes_after_batch(false, &empty));
+    }
+
+    #[test]
+    fn per_client_results_count_insertions_and_metadata_updates_separately() {
+        let inserted = serde_json::from_value::<crate::domain::sync_api::SyncResponse>(
+            serde_json::json!({"synced_scores":2,"inserted_scores":2,"metadata_updated":0}),
+        )
+        .unwrap();
+        let updated = serde_json::from_value::<crate::domain::sync_api::SyncResponse>(
+            serde_json::json!({"synced_scores":3,"inserted_scores":0,"metadata_updated":3}),
+        )
+        .unwrap();
+        let mut result = ClientResult::default();
+        result.record_response(&inserted);
+        assert_eq!(result.inserted, 2);
+        assert_eq!(
+            result.improved, 0,
+            "New records must not also appear as updated records"
+        );
+        result.record_response(&updated);
+        assert_eq!(result.inserted, 2);
+        assert_eq!(
+            result.improved, 3,
+            "Per-client updates must match the overall Updated card"
+        );
+    }
+
+    #[test]
+    fn upload_batches_keep_sources_separate_and_preserve_lane_order() {
+        let mut scores = vec![
+            make_item(
+                Some("a"),
+                None,
+                None,
+                "bmz_lr2oraja",
+                Some("2026-11-20T00:00:00Z"),
+                Some(3),
+                Some(100),
+            ),
+            make_item(
+                None,
+                Some("b"),
+                None,
+                "lr2",
+                Some("2026-11-21T00:00:00Z"),
+                Some(3),
+                Some(100),
+            ),
+            make_item(
+                Some("a"),
+                None,
+                None,
+                "bmz_lr2oraja_dx",
+                Some("2026-11-22T00:00:00Z"),
+                Some(4),
+                Some(120),
+            ),
+            make_item(
+                Some("a"),
+                None,
+                None,
+                "beatoraja",
+                Some("2026-11-23T00:00:00Z"),
+                Some(4),
+                Some(120),
+            ),
+        ];
+        let batches = score_upload_batches(&mut scores);
+        assert_eq!(batches.len(), 3);
+        assert!(batches
+            .iter()
+            .all(
+                |batch| batch.iter().all(|item| sync_client_type(&item.client_type)
+                    == sync_client_type(&batch[0].client_type))
+            ));
+        let bmz = batches
+            .iter()
+            .find(|batch| sync_client_type(&batch[0].client_type) == "bmz")
+            .unwrap();
+        assert_eq!(bmz.len(), 2);
+        assert_eq!(bmz[0].recorded_at.as_deref(), Some("2026-11-20T00:00:00Z"));
+        assert_eq!(bmz[1].recorded_at.as_deref(), Some("2026-11-22T00:00:00Z"));
+    }
+
+    #[test]
+    fn bmz_origin_segments_survive_daily_dedup_and_upload_ordering() {
+        let mut items = Vec::new();
+        for (order, imported) in [(4, false), (2, false), (3, true), (1, true)] {
+            let mut item = make_item(
+                Some("bmz-chart"),
+                None,
+                None,
+                "bmz_lr2oraja",
+                Some("2026-03-19T00:00:00Z"),
+                Some(5),
+                Some(110),
+            );
+            item.scorehash = Some(format!("bmz-segment-{order}"));
+            item.options =
+                Some(serde_json::json!({"bmz_import_only": imported, "bmz_event_order": order}));
+            items.push(item);
+        }
+        let (mut scores, groups) = dedup_same_day_records(items, march19());
+        assert!(groups.is_empty());
+        assert_eq!(scores.len(), 4);
+        let batches = score_upload_batches(&mut scores);
+        let orders = batches
+            .iter()
+            .flat_map(|batch| batch.iter())
+            .map(|score| {
+                score.options.as_ref().unwrap()["bmz_event_order"]
+                    .as_i64()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(orders, [1, 2, 3, 4]);
+        assert_eq!(
+            scores
+                .iter()
+                .map(|score| score.options.as_ref().unwrap()["bmz_import_only"]
+                    .as_bool()
+                    .unwrap())
+                .collect::<Vec<_>>(),
+            [true, false, true, false]
+        );
+    }
 
     fn make_item(
         fumen_sha256: Option<&str>,
@@ -2386,4 +2714,46 @@ mod tests {
             "[DEBUG] 残り3件の統合グループ詳細は詳細ログファイルに記録しました。"
         );
     }
+}
+
+fn sync_client_type(client: &str) -> &str {
+    if client.starts_with("bmz_") {
+        "bmz"
+    } else {
+        client
+    }
+}
+
+fn score_changes_after_batch(
+    previous: bool,
+    response: &crate::domain::sync_api::SyncResponse,
+) -> bool {
+    previous
+        || response.synced_scores > 0
+        || response.inserted_scores > 0
+        || response.has_event_metadata_changes
+}
+
+/// Attribute aggregate API counters exactly by sending one source per batch.
+fn score_upload_batches(scores: &mut [ScoreItem]) -> Vec<&[ScoreItem]> {
+    // Stable grouping preserves the ascending time order established by dedup.
+    scores.sort_by(|a, b| sync_client_type(&a.client_type).cmp(sync_client_type(&b.client_type)));
+    scores
+        .chunk_by(|a, b| sync_client_type(&a.client_type) == sync_client_type(&b.client_type))
+        .flat_map(|group| group.chunks(SCORE_BATCH_SIZE))
+        .collect()
+}
+
+/// Require acknowledgement before another BMZ profile can replace counters.
+fn confirm_bmz_profile(
+    cfg: &config::ClientConfig,
+    identity: &str,
+    confirmed: bool,
+) -> Result<(), String> {
+    if let Some(previous) = cfg.bmz_player_uuid.as_deref() {
+        if previous != identity && !confirmed {
+            return Err(format!("BMZ_PROFILE_CHANGED:{previous}:{identity}"));
+        }
+    }
+    Ok(())
 }

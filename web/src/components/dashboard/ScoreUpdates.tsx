@@ -39,6 +39,7 @@ import {
 import { resolveCourseClearDisplay } from "@/lib/course-update-clear-core.mjs";
 import { clearTdClass, rankTdClass } from "@/lib/score-cell-class";
 import { GoalAchievementList } from "@/components/goals/GoalAchievementList";
+import { envSortIndex } from "@/lib/client-types";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -88,6 +89,9 @@ function FumenTitleCell({
     fumen_md5?: string | null;
     sha256?: string | null;
     md5?: string | null;
+    source_client?: string | null;
+    source_client_detail?: Record<string, string | null> | null;
+    client_type?: string | null;
   };
   userId?: string;
   className?: string;
@@ -1165,7 +1169,9 @@ function FumenTab({
           );
           break;
         case "env":
-          cmp = (a.source_client ?? a.client_type).localeCompare(b.source_client ?? b.client_type);
+          cmp =
+            envSortIndex(a.source_client ?? a.client_type) - envSortIndex(b.source_client ?? b.client_type) ||
+            (a.source_client ?? a.client_type).localeCompare(b.source_client ?? b.client_type);
           break;
       }
       return sortAsc ? cmp : -cmp;

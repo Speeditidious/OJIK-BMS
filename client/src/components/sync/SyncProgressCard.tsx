@@ -9,11 +9,17 @@ const STAGE_ORDER: SyncStage[] = ["validating", "parsing", "supplementing", "upl
 const CLIENT_LABEL: Record<ClientType, string> = {
   lr2: "LR2",
   beatoraja: "beatoraja",
+  bmz: "BMZ",
 };
 
 export interface SyncProgressCardProps {
   stage: SyncStage | null;
-  progress: { global?: SyncProgressEvent; lr2?: SyncProgressEvent; beatoraja?: SyncProgressEvent };
+  progress: {
+    global?: SyncProgressEvent;
+    lr2?: SyncProgressEvent;
+    beatoraja?: SyncProgressEvent;
+    bmz?: SyncProgressEvent;
+  };
   ticker?: string | null;
 }
 
@@ -28,6 +34,7 @@ export function SyncProgressCard({ stage, progress, ticker }: SyncProgressCardPr
   if (stage === "parsing") {
     if (progress.lr2) lanes.push({ key: "lr2", label: CLIENT_LABEL.lr2, ev: progress.lr2 });
     if (progress.beatoraja) lanes.push({ key: "beatoraja", label: CLIENT_LABEL.beatoraja, ev: progress.beatoraja });
+    if (progress.bmz) lanes.push({ key: "bmz", label: CLIENT_LABEL.bmz, ev: progress.bmz });
   }
   if (lanes.length === 0) {
     lanes.push({ key: "global", label: t("client.sync.progress.global"), ev: progress.global });

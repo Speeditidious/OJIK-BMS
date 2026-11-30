@@ -7,7 +7,9 @@ import { LogViewer } from "./components/log/LogViewer";
 import { AboutFooter } from "./components/layout/AboutFooter";
 import { BannerStack } from "./components/layout/BannerStack";
 import { Topbar } from "./components/layout/Topbar";
+import { useSourceDisclosure } from "./hooks/use-source-disclosure";
 import { SourceCard } from "./components/source/SourceCard";
+import { BmzProfileChangeDialog } from "./components/sync/BmzProfileChangeDialog";
 import { ResultSummary } from "./components/sync/ResultSummary";
 import { SyncHero, SyncStubNotice } from "./components/sync/SyncHero";
 import { SyncProgressCard } from "./components/sync/SyncProgressCard";
@@ -15,6 +17,7 @@ import { UpdateDialog } from "./components/update/UpdateDialog";
 import { UpdateFailureDialog } from "./components/update/UpdateFailureDialog";
 import { FirstRunWizard } from "./components/wizard/FirstRunWizard";
 import { ToastStack } from "./components/primitives/Toast";
+import { buildSyncRequest, classifySyncStartError, shouldShowFirstRunWizard } from "./lib/bmz-profile";
 import { subscribe } from "./lib/tauri-events";
 import { changeClientLanguage } from "./lib/i18n/client";
 import { useAuthStore } from "./hooks/use-auth";
@@ -23,14 +26,14 @@ import { useSyncStore } from "./hooks/use-sync";
 import { useToastStore } from "./hooks/use-toast";
 import { useUpdateStore } from "./hooks/use-update";
 import { getDiagnosticsInfo, openDownloadPage, openExternalUrl, openSite } from "./tauri";
-import type { ClientFilter, ClientType, DiagnosticsInfo, LanguageCode, SyncRequest } from "./types";
+import type { ClientFilter, ClientType, DiagnosticsInfo, LanguageCode } from "./types";
 
 const DEFAULT_APP_VERSION = "1.0.0.beta1";
 const APP_VERSION = (import.meta.env.VITE_APP_VERSION ?? DEFAULT_APP_VERSION).replace(/^v/i, "");
 
 export default function App() {
   const { t } = useTranslation();
-  const { config, loadState, saveState, error, update } = useConfigStore();
+  const { config, loadState, saveState, error, update, reload } = useConfigStore();
   const { status: auth, isLoggingIn, login, logout } = useAuthStore();
   const sync = useSyncStore();
   const updater = useUpdateStore();
@@ -42,21 +45,37 @@ export default function App() {
   const [wizardDismissed, setWizardDismissed] = useState(false);
   const [stubMessage, setStubMessage] = useState<string | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
+  const sourceDisclosure = useSourceDisclosure();
   const [diagnosticsInfo, setDiagnosticsInfo] = useState<DiagnosticsInfo | null>(null);
-  const shouldShowFirstRunWizard = useRef<boolean | null>(null);
+  const [syncFilter, setSyncFilter] = useState<ClientFilter>("all");
+  const [profileChange, setProfileChange] = useState<{
+    oldUuid: string;
+    newUuid: string;
+    filter: ClientFilter;
+    fullSync: boolean;
+  } | null>(null);
+  // Decided once from the first loaded config so adding a path never re-opens the tutorial.
+  const firstRunWizardNeeded = useRef<boolean | null>(null);
 
   const lastTickerLog = useMemo(() => sync.logs[sync.logs.length - 1]?.message ?? null, [sync.logs]);
   const configLanguage = config?.language;
 
   const isSyncRunning = sync.state === "running";
-  if (config && shouldShowFirstRunWizard.current === null) {
-    shouldShowFirstRunWizard.current = !config.lr2_db_path && !config.beatoraja_db_dir;
+  if (config && firstRunWizardNeeded.current === null) {
+    firstRunWizardNeeded.current = shouldShowFirstRunWizard(config);
   }
-  const showWizard = !wizardDismissed && config && shouldShowFirstRunWizard.current === true;
+  const showWizard = !wizardDismissed && config && firstRunWizardNeeded.current === true;
 
   const lr2Ready = Boolean(config?.lr2_db_path);
   const beaReady = Boolean(config?.beatoraja_db_dir);
-  const anySourceReady = lr2Ready || beaReady;
+  const bmzReady = Boolean(config?.bmz_score_db_path);
+  const anySourceReady = lr2Ready || beaReady || bmzReady;
+  const availableClients = useMemo(
+    () => (["lr2", "beatoraja", "bmz"] as ClientType[]).filter((c) => (c === "lr2" ? lr2Ready : c === "beatoraja" ? beaReady : bmzReady)),
+    [lr2Ready, beaReady, bmzReady],
+  );
+  // Fall back to "all" when the chosen source loses its path.
+  const effectiveFilter: ClientFilter = syncFilter !== "all" && !availableClients.includes(syncFilter) ? "all" : syncFilter;
 
   const syncDisabledGlobal = !auth?.logged_in || !anySourceReady || isSyncRunning;
   const syncDisabledReason = !auth?.logged_in
@@ -128,15 +147,28 @@ export default function App() {
     }
   }, [configLanguage]);
 
+  // Rust persists the BMZ profile UUID / checkpoints at the end of a run; pull them so a later
+  // auto-save never overwrites them with stale values.
+  useEffect(() => {
+    if (sync.state === "finished" || sync.state === "error" || sync.state === "cancelled") {
+      void reload();
+    }
+  }, [sync.state, reload]);
+
   const handleStartSync = useCallback(
-    async (filter: ClientFilter, fullSync: boolean) => {
+    async (filter: ClientFilter, fullSync: boolean, confirmProfile = false) => {
       if (!config) return;
-      const request: SyncRequest = { client_filter: filter, full_sync: fullSync };
       try {
-        await sync.start(request);
+        await sync.start(buildSyncRequest(filter, fullSync, confirmProfile));
         setStubMessage(null);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        const classified = classifySyncStartError(msg);
+        if (classified.kind === "profileChanged") {
+          // Preflight stopped before any upload: ask the user, then retry with the flag.
+          setProfileChange({ oldUuid: classified.oldUuid, newUuid: classified.newUuid, filter, fullSync });
+          return;
+        }
         setStubMessage(msg);
         toast.push({
           tone: "warn",
@@ -320,12 +352,16 @@ export default function App() {
         />
 
         <section className="source-grid">
-          {(["lr2", "beatoraja"] as ClientType[]).map((client) => (
+          {(["lr2", "beatoraja", "bmz"] as ClientType[]).map((client) => (
             <SourceCard
               key={client}
               client={client}
               config={config}
               onUpdate={update}
+              disabled={isSyncRunning}
+              collapsible
+              expanded={sourceDisclosure.isExpanded(client)}
+              onToggleExpanded={() => sourceDisclosure.toggle(client)}
               onPickError={(msg) => toast.push({ tone: "warn", title: t("client.app.toasts.pathPickErrorTitle"), message: msg })}
             />
           ))}
@@ -337,8 +373,11 @@ export default function App() {
           syncRunning={isSyncRunning}
           syncDisabled={syncDisabledGlobal}
           syncDisabledReason={syncDisabledReason}
-          onQuickSync={() => handleStartSync("all", false)}
-          onFullSync={() => handleStartSync("all", true)}
+          availableClients={availableClients}
+          filter={effectiveFilter}
+          onFilterChange={setSyncFilter}
+          onQuickSync={() => handleStartSync(effectiveFilter, false)}
+          onFullSync={() => handleStartSync(effectiveFilter, true)}
           onCancel={() => sync.cancel()}
         />
 
@@ -467,6 +506,23 @@ export default function App() {
           }}
           onOpenDownloadPage={handleOpenDownloadPage}
           onClose={() => setUpdateFailureOpen(false)}
+        />
+      ) : null}
+
+      {profileChange ? (
+        <BmzProfileChangeDialog
+          open
+          oldUuid={profileChange.oldUuid}
+          newUuid={profileChange.newUuid}
+          onCancel={() => {
+            setProfileChange(null);
+            toast.push({ tone: "info", message: t("client.sync.bmzProfile.cancelled") });
+          }}
+          onConfirm={() => {
+            const pending = profileChange;
+            setProfileChange(null);
+            void handleStartSync(pending.filter, pending.fullSync, true);
+          }}
         />
       ) : null}
 

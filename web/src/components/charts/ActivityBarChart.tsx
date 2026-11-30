@@ -19,12 +19,13 @@ import { pickTickResolution, formatTick, computeTicks } from "@/lib/axis-format"
 import { formatCompactNumber } from "@/lib/rating-format";
 import { ACTIVITY_CATEGORIES } from "@/lib/activity-categories";
 import { niceTicks } from "@/lib/axis-ticks";
+import { firstSyncFamilyVisible, type FirstSyncDates } from "@/lib/client-types";
 
 export type ActivitySeries = "updates" | "plays" | "new_plays" | "rating_updates";
 
 interface ActivityBarChartProps {
   data: ActivityDay[];
-  firstSyncDates?: { lr2?: string; beatoraja?: string };
+  firstSyncDates?: FirstSyncDates;
   clientType?: ClientTypeFilter;
   courseData?: CourseActivityItem[];
   activeModes?: ActivitySeries[];
@@ -168,16 +169,26 @@ export function ActivityBarChart({
   const syncByDate = useMemo(() => {
     const map: Record<string, { labels: string[]; hideCount: boolean }> = {};
     if (!firstSyncDates) return map;
-    if (clientType !== "beatoraja" && firstSyncDates.lr2) {
+    const ct = clientType ?? "all";
+    if (firstSyncFamilyVisible(ct, "lr2") && firstSyncDates.lr2) {
       const prev = map[firstSyncDates.lr2] ?? { labels: [], hideCount: true };
       prev.labels.push(`LR2 ${t("dashboard.activity.firstSync")}`);
       map[firstSyncDates.lr2] = prev;
     }
-    if (clientType !== "lr2" && firstSyncDates.beatoraja) {
+    if (firstSyncFamilyVisible(ct, "beatoraja") && firstSyncDates.beatoraja) {
       const prev = map[firstSyncDates.beatoraja] ?? { labels: [], hideCount: true };
       prev.labels.push(`Beatoraja ${t("dashboard.activity.firstSync")}`);
       prev.hideCount = false;
       map[firstSyncDates.beatoraja] = prev;
+    }
+    if (firstSyncFamilyVisible(ct, "bmz") && firstSyncDates.bmz) {
+      const prev = map[firstSyncDates.bmz];
+      const entry = prev ?? { labels: [], hideCount: false };
+      entry.labels.push(`BMZ ${t("dashboard.activity.firstSync")}`);
+      if (prev) {
+        prev.hideCount = false;
+      }
+      map[firstSyncDates.bmz] = entry;
     }
     return map;
   }, [firstSyncDates, clientType, t]);
@@ -330,7 +341,7 @@ export function ActivityBarChart({
             <ReferenceLine
               key={`sync-${date}`}
               x={date}
-              stroke="hsl(var(--accent))"
+              stroke={"hsl(var(--accent))"}
               strokeDasharray="4 3"
               strokeWidth={1.5}
               label={<SyncLabel labels={meta.labels} />}

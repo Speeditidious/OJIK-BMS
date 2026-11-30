@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { useLevelDisplayPrefs } from "@/hooks/use-preferences";
+import { buildFumensListParams } from "@/lib/songs-search-core.mjs";
 import type { FumenListResponse, FumenSearchField, FumenSearchMode } from "@/types";
 
 interface UseFumensListParams {
@@ -46,15 +47,7 @@ export function useFumensList({
       levelDisplayPrefs.ojik_custom_show_non_regular,
     ],
     queryFn: () => {
-      const params = new URLSearchParams({
-        field,
-        page: String(page),
-        limit: String(limit),
-        sort_by: sortBy,
-        sort_dir: sortDir,
-        search_mode: searchMode,
-      });
-      if (q.trim()) params.set("q", q.trim());
+      const params = buildFumensListParams({ field, q, searchMode, page, sortBy, sortDir, limit });
       return api.get<FumenListResponse>(`/fumens/?${params.toString()}`);
     },
     enabled,

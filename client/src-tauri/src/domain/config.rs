@@ -1,11 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
 const CONFIG_DIR_NAME: &str = "OJIKBMS_Client";
 const CONFIG_FILE_NAME: &str = "config.json";
+static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -17,6 +19,12 @@ pub struct ClientConfig {
     pub beatoraja_db_dir: Option<String>,
     pub beatoraja_songdata_db_path: Option<String>,
     pub beatoraja_songinfo_db_path: Option<String>,
+    pub bmz_score_db_path: Option<String>,
+    pub bmz_library_db_path: Option<String>,
+    pub bmz_player_uuid: Option<String>,
+    pub bmz_last_history_id: Option<i64>,
+    pub bmz_last_course_id: Option<i64>,
+    pub bmz_last_synced_at: Option<String>,
     pub last_synced_at: Option<String>,
     pub client_types: Vec<String>,
     pub refresh_token_expire_days: u32,
@@ -44,8 +52,18 @@ impl Default for ClientConfig {
             beatoraja_db_dir: None,
             beatoraja_songdata_db_path: None,
             beatoraja_songinfo_db_path: None,
+            bmz_score_db_path: None,
+            bmz_library_db_path: None,
+            bmz_player_uuid: None,
+            bmz_last_history_id: None,
+            bmz_last_course_id: None,
+            bmz_last_synced_at: None,
             last_synced_at: None,
-            client_types: vec!["lr2".to_string(), "beatoraja".to_string()],
+            client_types: vec![
+                "lr2".to_string(),
+                "beatoraja".to_string(),
+                "bmz".to_string(),
+            ],
             refresh_token_expire_days: 30,
             last_update_check_at: None,
             dismissed_update_id: None,
@@ -96,6 +114,30 @@ pub fn load(app: &tauri::AppHandle) -> anyhow::Result<ClientConfig> {
 }
 
 pub fn save(app: &tauri::AppHandle, config: &ClientConfig) -> anyhow::Result<ClientConfig> {
+    let _guard = CONFIG_WRITE_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Config write lock poisoned"))?;
+    save_unlocked(app, config)
+}
+
+/// Atomically update the latest persisted config without losing concurrent edits.
+pub fn update(
+    app: &tauri::AppHandle,
+    update: impl FnOnce(ClientConfig) -> ClientConfig,
+) -> anyhow::Result<ClientConfig> {
+    let _guard = CONFIG_WRITE_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Config write lock poisoned"))?;
+    let path = config_file(app)?;
+    let current = if path.is_file() {
+        serde_json::from_str::<ClientConfig>(&fs::read_to_string(path)?)?
+    } else {
+        ClientConfig::default()
+    };
+    save_unlocked(app, &update(current))
+}
+
+fn save_unlocked(app: &tauri::AppHandle, config: &ClientConfig) -> anyhow::Result<ClientConfig> {
     let path = config_file(app)?;
     write_atomic(
         &path,

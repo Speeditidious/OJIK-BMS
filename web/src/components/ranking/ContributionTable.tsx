@@ -23,6 +23,7 @@ import { songHref } from "@/lib/song-href";
 import { formatTableLevelWithSymbolForDisplay } from "@/lib/table-level-display";
 import { cn } from "@/lib/utils";
 import { shouldToggleFumenRow } from "@/lib/fumen-row-toggle-core.mjs";
+import { envSortIndex, sourceBadgeInfo } from "@/lib/client-types";
 
 const ROW_HEIGHT = 44;
 const MAX_TABLE_HEIGHT = 420;
@@ -159,13 +160,7 @@ function compareSortString(left: string | null | undefined, right: string | null
 }
 
 function envLabelFromEntry(entry: RankingContributionEntry): string {
-  if (entry.source_client) return entry.source_client;
-  const unique = Array.from(new Set(entry.client_types.filter(Boolean)));
-  if (unique.length === 0) return "";
-  if (unique.length > 1) return "MIX";
-  if (unique[0] === "lr2") return "LR";
-  if (unique[0] === "beatoraja") return "BR";
-  return unique[0]?.toUpperCase() ?? "";
+  return sourceBadgeInfo(entry.source_client, entry.client_types).label ?? "";
 }
 
 function cellAlignClass(align: TableColumn["align"]): string {
@@ -244,7 +239,11 @@ function compareEntries(
       sortDir,
     );
   } else if (sortBy === "env") {
-    result = compareSortString(envLabelFromEntry(left), envLabelFromEntry(right), sortDir);
+    // Mirrors the server env order: LR2 -> Beatoraja -> MIX -> BMZ -> empty.
+    const leftEnv = envLabelFromEntry(left);
+    const rightEnv = envLabelFromEntry(right);
+    result = compareSortNumber(envSortIndex(leftEnv), envSortIndex(rightEnv), sortDir);
+    if (result === 0) result = compareSortString(leftEnv, rightEnv, sortDir);
   } else if (sortBy === "recorded_at") {
     result = compareSortString(left.sort_recorded_at ?? left.recorded_at, right.sort_recorded_at ?? right.recorded_at, sortDir);
   }

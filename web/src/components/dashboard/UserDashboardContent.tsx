@@ -63,6 +63,8 @@ import { pickTickResolution, formatTick, computeTicks } from "@/lib/axis-format"
 import { niceTicks, decimalsForStep } from "@/lib/axis-ticks";
 import { buildDashboardUrl, getDashboardRankingTable, mergeDashboardParams } from "@/lib/dashboard-url-state.mjs";
 import { useAuthStore } from "@/stores/auth";
+import { useDashboardBmzRulePref, useUpdateDashboardBmzRulePref } from "@/hooks/use-preferences";
+import { firstSyncDatesFrom, isBmzRule, resolveDefaultBmzRule, shouldShowBmz } from "@/lib/client-types";
 import { useMonthDayNotes } from "@/hooks/use-day-notes";
 import { DayNotePopover } from "@/components/fumen/DayNotePopover";
 import { getInitialBrowserSearch } from "@/lib/static-route";
@@ -484,7 +486,13 @@ export function UserDashboardContent({ userId }: { userId: string }) {
     );
   }, [initialMigratedSearch]);
 
-  const [clientType, setClientType] = useState<ClientTypeFilter>("all");
+  const [selectedClientType, setClientType] = useState<ClientTypeFilter>("all");
+  const { data: allSummary, isSuccess: allSummaryLoaded } = usePlaySummary("all", userId);
+  const showBmz = shouldShowBmz(allSummary);
+  const bmzRuleCounts = allSummary?.bmz_rule_counts;
+  // A selected bmz_* rule falls back to "all" only once the summary confirms there is no BMZ data.
+  const clientType: ClientTypeFilter =
+    isBmzRule(selectedClientType) && allSummaryLoaded && !showBmz ? "all" : selectedClientType;
   const [heatmapYear, setHeatmapYear] = useState(CURRENT_YEAR);
   const [activityRange, setActivityRange] = useState<DateRangeValue>(() => makeDefaultRange(30));
   const [activityView, setActivityView] = useState<"updates" | "plays" | "new_plays" | "rating_updates">("updates");
@@ -530,6 +538,9 @@ export function UserDashboardContent({ userId }: { userId: string }) {
   const { data: summaryData } = usePlaySummary("all", userId, showAnyActivityOverview);
 
   const { data: calHeatmapData } = useActivityHeatmap(calYear, clientType, userId, showCalendarOverview);
+  const bmzPref = useDashboardBmzRulePref(isOwner);
+  const updateBmzPref = useUpdateDashboardBmzRulePref();
+  const { data: calBmzData } = useActivityHeatmap(calYear, "bmz", userId, showCalendarOverview && showBmz);
   const { data: calLr2Data } = useActivityHeatmap(calYear, "lr2", userId, showCalendarOverview);
   const { data: calBeatorajaData } = useActivityHeatmap(calYear, "beatoraja", userId, showCalendarOverview);
   const calRatingStatus = useRatingUpdateStatus(
@@ -586,14 +597,10 @@ export function UserDashboardContent({ userId }: { userId: string }) {
     rankingTablesLoading ||
     (showActivityOverview && (ratingHistory.isLoading || (ratingHistory.isFetching && !ratingHistory.data)));
 
-  const firstSyncDates = useMemo(() => {
-    const map = summaryData?.first_synced_by_client;
-    if (!map) return undefined;
-    return {
-      lr2: map.lr2 ? map.lr2.slice(0, 10) : undefined,
-      beatoraja: map.beatoraja ? map.beatoraja.slice(0, 10) : undefined,
-    };
-  }, [summaryData]);
+  const firstSyncDates = useMemo(
+    () => firstSyncDatesFrom(summaryData?.first_synced_by_client),
+    [summaryData],
+  );
 
   const heatmapRatingMap = useMemo(
     () => Object.fromEntries((heatmapData?.data ?? []).map((item) => [item.date, item.rating_updates ?? 0])),
@@ -705,7 +712,18 @@ export function UserDashboardContent({ userId }: { userId: string }) {
           />
         </div>
 
-        <StatsGrid userId={userId} clientType={clientType} onClientTypeChange={setClientType} />
+        <StatsGrid
+          userId={userId}
+          clientType={clientType}
+          onClientTypeChange={setClientType}
+          showBmz={showBmz}
+          bmzRuleCounts={bmzRuleCounts}
+          onBmzSelect={() => setClientType(resolveDefaultBmzRule(bmzPref, bmzRuleCounts))}
+          onBmzRuleSelect={(rule) => {
+            setClientType(rule);
+            if (isOwner) updateBmzPref.mutate(rule);
+          }}
+        />
 
         <Tabs value={currentTab} onValueChange={handleTabChange} className="space-y-4">
           <TabsList>
@@ -983,8 +1001,10 @@ export function UserDashboardContent({ userId }: { userId: string }) {
                       setCalMonth(month);
                     }}
                     firstSyncDates={firstSyncDates}
+                    clientType={clientType}
                     dataLr2={clientType === "all" ? calLr2Data?.data : undefined}
                     dataBeatoraja={clientType === "all" ? calBeatorajaData?.data : undefined}
+                    dataBmz={clientType === "all" && showBmz ? calBmzData?.data : undefined}
                     courseData={calCourseData ?? []}
                     ratingUpdatesData={calendarRatingUpdatesData}
                     ratingUpdatesPending={calendarRatingUpdatesPending}

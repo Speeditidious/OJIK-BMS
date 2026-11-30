@@ -1,7 +1,8 @@
 .sync-hero {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px 20px;
   padding: 18px 20px;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
@@ -9,11 +10,7 @@
   box-shadow: var(--shadow-card);
 }
 
-@media (max-width: 720px) {
-  .sync-hero { grid-template-columns: 1fr; }
-}
-
-.sync-hero-info { display: grid; gap: 10px; align-content: center; min-width: 0; }
+.sync-hero-info { display: grid; gap: 10px; align-content: center; flex: 1 1 280px; min-width: 0; }
 
 .sync-hero-eyebrow {
   display: inline-flex;
@@ -45,19 +42,24 @@
 
 .sync-hero-actions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: 10px;
-  align-self: center;
+  flex: 0 1 auto;
+  margin-left: auto;
+  max-width: 100%;
 }
 
 .sync-hero-actions .btn {
   min-width: 164px;
+  max-width: 100%;
 }
 
 @media (max-width: 720px) {
-  .sync-hero-actions { flex-direction: column; align-items: stretch; }
+  .sync-hero-actions { flex: 1 1 100%; margin-left: 0; flex-direction: column; align-items: stretch; }
   .sync-hero-actions .tooltip-wrap { width: 100%; }
-  .sync-hero-actions .btn { width: 100%; }
+  .sync-hero-actions .btn { width: 100%; min-width: 0; white-space: normal; }
 }
 
 /* SyncProgressCard */
@@ -211,3 +213,44 @@
 
 .stub-card-title { color: var(--accent); font-weight: 600; }
 .stub-card-body { font-size: 0.85rem; }
+
+/* Source control in the sync hero: its own full-width row so it never squeezes the info column. */
+.sync-source-control {
+  flex: 1 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.sync-source-control .btn { min-width: 0; }
+
+/* Per-client result lines */
+.result-per-client {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+.result-per-client-name { color: var(--text); font-weight: 600; }
+
+/* BMZ profile change dialog */
+.bmz-uuid-compare {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 12px;
+  margin: 12px 0;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border-radius: var(--radius-md);
+  font-family: ui-monospace, "Consolas", "D2Coding", monospace;
+  font-size: 0.84rem;
+}
+.bmz-uuid-compare dt { color: var(--muted); }
+.bmz-uuid-compare dd { margin: 0; color: var(--text); }
+.bmz-uuid-compare dd.is-old { color: var(--muted); }
+.bmz-profile-notes { margin: 0; padding-left: 18px; display: grid; gap: 4px; color: var(--muted); font-size: 0.84rem; }

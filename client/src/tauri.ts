@@ -6,6 +6,7 @@ import { check, type DownloadEvent } from "@tauri-apps/plugin-updater";
 
 import type {
   AuthStatus,
+  BmzDetectedPaths,
   ClientConfig,
   DiagnosticsInfo,
   PathProbe,
@@ -22,8 +23,14 @@ const browserConfig: ClientConfig = {
   beatoraja_db_dir: null,
   beatoraja_songdata_db_path: null,
   beatoraja_songinfo_db_path: null,
+  bmz_score_db_path: null,
+  bmz_library_db_path: null,
+  bmz_player_uuid: null,
+  bmz_last_history_id: null,
+  bmz_last_course_id: null,
+  bmz_last_synced_at: null,
   last_synced_at: null,
-  client_types: ["lr2", "beatoraja"],
+  client_types: ["lr2", "beatoraja", "bmz"],
   refresh_token_expire_days: 30,
   last_update_check_at: null,
   dismissed_update_id: null,
@@ -88,6 +95,21 @@ export async function getDiagnosticsInfo(): Promise<DiagnosticsInfo> {
     };
   }
   return invoke<DiagnosticsInfo>("get_diagnostics_info");
+}
+
+/**
+ * Detect the active BMZ profile's score.db / library.db.
+ * Without `dataDir` the platform default and portable locations are searched;
+ * with it, that BMZ data folder is inspected. IPC failures degrade to "not found".
+ */
+export async function detectBmzPaths(dataDir?: string | null): Promise<BmzDetectedPaths> {
+  const empty: BmzDetectedPaths = { score_db_path: null, library_db_path: null, data_dir: null };
+  if (!isTauriRuntime()) return empty;
+  try {
+    return await invoke<BmzDetectedPaths>("detect_bmz_paths", { dataDir: dataDir ?? null });
+  } catch {
+    return empty;
+  }
 }
 
 export async function pickFolder(kind: string): Promise<string | null> {

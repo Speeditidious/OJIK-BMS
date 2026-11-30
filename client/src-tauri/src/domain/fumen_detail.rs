@@ -91,30 +91,31 @@ pub async fn run_detail_sync(
     let mut supplemented_sha256s = Vec::new();
 
     if !beatoraja_items.is_empty() {
-        let pairs = beatoraja_items
-            .iter()
-            .filter_map(|item| {
-                Some(json!({ "md5": item.md5.as_ref()?, "sha256": item.sha256.as_ref()? }))
-            })
-            .collect::<Vec<_>>();
-
-        for batch in pairs.chunks(5000) {
-            let payload = json!({
-                "client_type": "beatoraja",
-                "items": batch,
-            });
-            match api
-                .post_json::<SupplementResponse>("/fumens/supplement", &payload)
-                .await
-            {
-                Ok(response) => {
-                    summary.supplemented += response.supplemented;
-                    supplemented_md5s.extend(response.supplemented_md5s);
-                    supplemented_sha256s.extend(response.supplemented_sha256s);
-                }
-                Err(error) => {
-                    summary.errors.push(format!("해시 보강 오류: {error:#}"));
-                    break;
+        for client_type in ["beatoraja", "bmz"] {
+            let pairs = beatoraja_items
+                .iter()
+                .filter(|item| item.client_type == client_type)
+                .filter_map(|item| {
+                    Some(json!({ "md5": item.md5.as_ref()?, "sha256": item.sha256.as_ref()? }))
+                })
+                .collect::<Vec<_>>();
+            for batch in pairs.chunks(5000) {
+                let payload = json!({"client_type": client_type, "items": batch});
+                match api
+                    .post_json::<SupplementResponse>("/fumens/supplement", &payload)
+                    .await
+                {
+                    Ok(response) => {
+                        summary.supplemented += response.supplemented;
+                        supplemented_md5s.extend(response.supplemented_md5s);
+                        supplemented_sha256s.extend(response.supplemented_sha256s);
+                    }
+                    Err(error) => {
+                        summary
+                            .errors
+                            .push(format!("Hash supplementation failed: {error:#}"));
+                        break;
+                    }
                 }
             }
         }
@@ -154,6 +155,7 @@ pub async fn run_detail_sync(
         .map(|k| {
             k.keymode_missing_md5
                 .iter()
+                .chain(k.bpm_min_missing_md5.iter())
                 .map(|v| v.to_lowercase())
                 .collect()
         })
@@ -166,22 +168,36 @@ pub async fn run_detail_sync(
 
     let mut all_items = Vec::new();
     all_items.append(&mut beatoraja_items);
-    all_items.extend(
-        lr2_items
-            .into_iter()
-            .filter(|item| lr2_item_should_send(item, &known_md5, &known_sha256, &keymode_missing_md5)),
-    );
+    all_items.extend(lr2_items.into_iter().filter(|item| {
+        lr2_item_should_send(item, &known_md5, &known_sha256, &keymode_missing_md5)
+    }));
 
     let mut seen_sha256 = HashSet::new();
     let mut seen_md5 = HashSet::new();
+    let mut bmz_sha256 = HashSet::new();
+    let mut bmz_md5 = HashSet::new();
     all_items.retain(|item| {
         let sha256_seen = item
             .sha256
             .as_ref()
             .is_some_and(|sha256| seen_sha256.contains(sha256));
         let md5_seen = item.md5.as_ref().is_some_and(|md5| seen_md5.contains(md5));
-        if sha256_seen || md5_seen {
+        // BMZ deliberately omits bpm_min. A following LR2 row may fill it,
+        // including charts first inserted in this same full sync.
+        let fills_bmz_bpm = item.client_type == "lr2"
+            && item.bpm_min.is_some()
+            && (item.sha256.as_ref().is_some_and(|h| bmz_sha256.contains(h))
+                || item.md5.as_ref().is_some_and(|h| bmz_md5.contains(h)));
+        if (sha256_seen || md5_seen) && !fills_bmz_bpm {
             return false;
+        }
+        if item.client_type == "bmz" {
+            if let Some(hash) = &item.sha256 {
+                bmz_sha256.insert(hash.clone());
+            }
+            if let Some(hash) = &item.md5 {
+                bmz_md5.insert(hash.clone());
+            }
         }
         if let Some(sha256) = &item.sha256 {
             seen_sha256.insert(sha256.clone());
@@ -351,7 +367,12 @@ mod tests {
         let keymode_missing_md5 = hashset(&[]);
 
         assert!(
-            !beatoraja_item_should_send(&item, &complete_sha256, &complete_md5, &keymode_missing_md5),
+            !beatoraja_item_should_send(
+                &item,
+                &complete_sha256,
+                &complete_md5,
+                &keymode_missing_md5
+            ),
             "complete beatoraja item not needing keymode should be excluded"
         );
     }
@@ -368,7 +389,12 @@ mod tests {
         let keymode_missing_md5 = hashset(&[&md5_a]);
 
         assert!(
-            beatoraja_item_should_send(&item, &complete_sha256, &complete_md5, &keymode_missing_md5),
+            beatoraja_item_should_send(
+                &item,
+                &complete_sha256,
+                &complete_md5,
+                &keymode_missing_md5
+            ),
             "complete beatoraja item whose md5 is in keymode_missing_md5 should be retained"
         );
     }
@@ -384,7 +410,12 @@ mod tests {
         let keymode_missing_md5 = hashset(&[]);
 
         assert!(
-            beatoraja_item_should_send(&item, &complete_sha256, &complete_md5, &keymode_missing_md5),
+            beatoraja_item_should_send(
+                &item,
+                &complete_sha256,
+                &complete_md5,
+                &keymode_missing_md5
+            ),
             "incomplete beatoraja item should always be sent"
         );
     }
@@ -397,7 +428,10 @@ mod tests {
         summary.enriched += 3;
         summary.enriched -= 1; // overlap_count deduction
 
-        assert_eq!(summary.inserted, 5, "inserted should be unaffected by enriched changes");
+        assert_eq!(
+            summary.inserted, 5,
+            "inserted should be unaffected by enriched changes"
+        );
         assert_eq!(summary.enriched, 2, "enriched after overlap deduction");
     }
 }

@@ -27,18 +27,24 @@ from app.services.ranking_calculator import (
     _exp_level,
     standardize_rating,
 )
-from app.services.ranking_config import RankingConfig, TableRankingConfig
+from app.services.ranking_config import (
+    RankingConfig,
+    TableRankingConfig,
+    get_ranking_config,
+)
 from app.services.ranking_dashboard import (
     _apply_history_row,
     _canonical_key,
     _canonical_key_maps,
+    _is_top_rating_key,
     _query_table_score_history,
     _rating_update_countable_top_keys,
     _top_keys_from_values,
 )
+from app.utils.client_types import is_bmz_imported_event, score_client_filter
 
 _INSERT_CHUNK_SIZE = 1000
-RATING_DERIVED_SCHEMA_VERSION = 1
+RATING_DERIVED_SCHEMA_VERSION = 4
 
 
 def _ranking_config_fingerprint(config: RankingConfig) -> str:
@@ -136,7 +142,7 @@ def _rating_update_excluded_dates(first_synced_at: dict[str, str] | None) -> set
     """Return first-sync dates excluded from rating-update count materialization."""
     first_synced = first_synced_at or {}
     excluded_dates: set[date] = set()
-    for client_type in ("lr2", "beatoraja"):
+    for client_type in ("lr2", "beatoraja", "bmz"):
         ts_str = first_synced.get(client_type)
         if not ts_str:
             continue
@@ -179,6 +185,7 @@ async def _build_user_table_rating_derived_rows(
     )
     if not history_rows:
         return ([], [], {})
+    has_imported_events = any(is_bmz_imported_event(row.get("client_type"), row.get("options")) for row in history_rows)
 
     sha256_to_md5, md5_to_sha256 = _canonical_key_maps(targets)
     targets_by_key = {
@@ -205,6 +212,8 @@ async def _build_user_table_rating_derived_rows(
 
         effective_date = effective_ts.date()
         previous_values_snapshot = dict(current_values)
+        native_updated_keys: set[tuple[str | None, str | None]] = set()
+        imported_updated_keys: set[tuple[str | None, str | None]] = set()
         previous_top_keys = _top_keys_from_values(
             previous_values_snapshot,
             targets_by_key,
@@ -235,6 +244,11 @@ async def _build_user_table_rating_derived_rows(
             )
             if changed and canonical is not None:
                 current_exp += current_values.get(canonical, 0.0) - previous_value
+                if abs(current_values.get(canonical, 0.0) - previous_value) > 1e-9:
+                    if is_bmz_imported_event(row.get("client_type"), row.get("options")):
+                        imported_updated_keys.add(canonical)
+                    elif has_imported_events and _is_top_rating_key(canonical, current_values, targets_by_key, table_cfg.top_n):
+                        native_updated_keys.add(canonical)
             row_index += 1
 
         current_top_keys = _top_keys_from_values(current_values, targets_by_key, table_cfg.top_n)
@@ -245,6 +259,7 @@ async def _build_user_table_rating_derived_rows(
             previous_top_keys,
             current_top_keys,
         )
+        updated_top_keys -= imported_updated_keys - native_updated_keys
 
         if abs(current_exp - previous_exp) > 1e-9 or abs(current_rating - previous_rating) > 1e-9:
             checkpoints.append(
@@ -444,6 +459,39 @@ async def rebuild_user_rating_derived_data(
         )
 
 
+async def has_bmz_scores(user_id: uuid.UUID, db: AsyncSession) -> bool:
+    """Return whether a user's rating data requires the current BMZ algorithm.
+
+    BMZ rows embed states that sweeps apply silently, and older materializations
+    may include BMZ rows that are no longer read, so any BMZ row qualifies.
+    """
+    return bool(await db.scalar(select(select(UserScore.id).where(
+        UserScore.user_id == user_id,
+        score_client_filter(UserScore.client_type, "bmz"),
+    ).exists())))
+
+
+async def _has_current_import_event_derived_data(
+    user_id: uuid.UUID, table_ids: list[uuid.UUID], db: AsyncSession,
+) -> bool:
+    """Reject old imported-event materializations without invalidating legacy users."""
+    if not await has_bmz_scores(user_id, db):
+        return True
+    result = await db.execute(select(UserRatingDerivedState).where(
+        UserRatingDerivedState.user_id == user_id,
+        UserRatingDerivedState.table_id.in_(table_ids),
+    ))
+    states = {state.table_id: state for state in result.scalars().all()}
+    try:
+        fingerprint = _ranking_config_fingerprint(get_ranking_config())
+    except RuntimeError:
+        return False
+    return all(not _requires_full_rating_derived_rebuild(
+        states.get(table_id), schema_version=RATING_DERIVED_SCHEMA_VERSION,
+        config_fingerprint=fingerprint,
+    ) for table_id in table_ids)
+
+
 async def has_fresh_user_table_rating_derived_data(
     user_id: uuid.UUID,
     table_id: uuid.UUID,
@@ -469,7 +517,7 @@ async def has_fresh_user_table_rating_derived_data(
             UserTableRatingCheckpoint.table_id == table_id,
         ).limit(1)
     )
-    return derived_exists.scalar_one_or_none() is not None
+    return derived_exists.scalar_one_or_none() is not None and await _has_current_import_event_derived_data(user_id, [table_id], db)
 
 
 async def has_fresh_user_rating_derived_data(
@@ -502,7 +550,7 @@ async def has_fresh_user_rating_derived_data(
             UserTableRatingCheckpoint.table_id.in_(table_ids),
         ).limit(1)
     )
-    return derived_exists.scalar_one_or_none() is not None
+    return derived_exists.scalar_one_or_none() is not None and await _has_current_import_event_derived_data(user_id, table_ids, db)
 
 
 async def fetch_user_table_rating_history_points(

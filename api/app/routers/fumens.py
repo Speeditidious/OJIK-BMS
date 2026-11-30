@@ -39,6 +39,12 @@ from app.services.level_display_preferences import (
     resolve_non_regular_hidden_levels,
     resolve_visible_table_ids,
 )
+from app.services.score_row_detail import _BMZ_ARRANGEMENT_LABELS
+from app.utils.client_types import (
+    FUMEN_DETAIL_CLIENT_TYPES,
+    eligible_score,
+    score_client_filter,
+)
 from app.utils.numeric_filter import numeric_clause, parse_length_to_ms
 from app.utils.score_enums import (
     ARRANGEMENT_KANJI_REV,
@@ -210,6 +216,7 @@ def _build_score_agg_subquery(user_id: _uuid.UUID) -> Any:
     score_join_cond = and_(
         UserScore.user_id == user_id,
         UserScore.fumen_id == Fumen.fumen_id,
+        eligible_score(UserScore),
     )
     return (
         select(
@@ -219,7 +226,7 @@ def _build_score_agg_subquery(user_id: _uuid.UUID) -> Any:
             func.min(UserScore.min_bp).label("best_min_bp"),
             func.max(UserScore.rate).label("best_rate"),
             func.max(rank_order).label("rank_order"),
-            func.sum(UserScore.play_count).label("total_plays"),
+            func.max(UserScore.play_count).label("total_plays"),
         )
         .select_from(Fumen)
         .outerjoin(UserScore, score_join_cond)
@@ -238,6 +245,7 @@ def _score_exists_cond(user_id: _uuid.UUID, cond: Any) -> Any:
         select(literal(1)).select_from(UserScore).where(
             UserScore.user_id == user_id,
             UserScore.fumen_id == Fumen.fumen_id,
+            eligible_score(UserScore),
             cond,
         )
     )
@@ -317,11 +325,11 @@ def _build_field_condition(
         return _score_exists_cond(user.id, cond) if cond is not None else None
 
     if field == "env":
-        client_map = {"LR": "lr2", "BR": "beatoraja"}
+        client_map = {"LR": "lr2", "BR": "beatoraja", "BMZ": "bmz"}
         ct = client_map.get(q.upper())
         if ct is None:
             return None
-        return _score_exists_cond(user.id, UserScore.client_type == ct)
+        return _score_exists_cond(user.id, score_client_filter(UserScore.client_type, ct))
 
     if field == "option":
         arr_name = ARRANGEMENT_KANJI_REV.get(q)
@@ -340,6 +348,9 @@ def _build_field_condition(
                 UserScore.client_type == "beatoraja",
                 sa.cast(UserScore.options["option"].astext, sa.Integer) == idx,
             ))
+        bmz_names = [name for name, label in _BMZ_ARRANGEMENT_LABELS.items() if label == arr_name]
+        if bmz_names:
+            sub_conds.append(and_(score_client_filter(UserScore.client_type, "bmz"), UserScore.options["arrange"].astext.in_(bmz_names)))
         if not sub_conds:
             return None
         return _score_exists_cond(user.id, or_(*sub_conds))
@@ -830,6 +841,7 @@ class KnownHashesResponse(BaseModel):
     partial_sha256: list[str]
     partial_md5: list[str]
     keymode_missing_md5: list[str] = []
+    bpm_min_missing_md5: list[str] = []
 
 
 # Detail columns — NULL이 하나라도 있으면 "partial"
@@ -881,6 +893,7 @@ async def get_known_hashes(
             Fumen.sha256,
             Fumen.md5,
             Fumen.keymode,
+            Fumen.bpm_min,
             detail_all_filled.label("is_complete"),
         )
     )
@@ -891,6 +904,7 @@ async def get_known_hashes(
     partial_sha256: list[str] = []
     partial_md5: list[str] = []
     keymode_missing_md5: list[str] = []
+    bpm_min_missing_md5: list[str] = []
 
     for row in rows:
         if row.is_complete:
@@ -907,6 +921,8 @@ async def get_known_hashes(
         # fumen may have NULL keymode (added after the fumen was first synced).
         if row.keymode is None and row.md5:
             keymode_missing_md5.append(row.md5)
+        if getattr(row, "bpm_min", None) is None and row.md5:
+            bpm_min_missing_md5.append(row.md5)
 
     return KnownHashesResponse(
         complete_sha256=complete_sha256,
@@ -914,6 +930,7 @@ async def get_known_hashes(
         partial_sha256=partial_sha256,
         partial_md5=partial_md5,
         keymode_missing_md5=keymode_missing_md5,
+        bpm_min_missing_md5=bpm_min_missing_md5,
     )
 
 
@@ -953,6 +970,7 @@ class FumenDetailSyncResponse(BaseModel):
     enriched: int
     skipped: int
     overlap_count: int = 0  # enriched 중 supplemented와 겹치는 수 (double-count 보정용)
+    errors: list[str] = []
 
 
 @router.post("/sync-details", response_model=FumenDetailSyncResponse)
@@ -975,6 +993,9 @@ async def sync_fumen_details(
     if not body.items:
         return FumenDetailSyncResponse(inserted=0, enriched=0, skipped=0)
 
+    errors = [f"Unsupported fumen detail client_type: {item.client_type}" for item in body.items if item.client_type not in FUMEN_DETAIL_CLIENT_TYPES]
+    invalid_count = len(errors)
+    body = body.model_copy(update={"items": sorted((item for item in body.items if item.client_type in FUMEN_DETAIL_CLIENT_TYPES), key=lambda item: {"beatoraja": 0, "bmz": 1, "lr2": 2}[item.client_type])})
     supplemented_md5_set = set(body.supplemented_md5s)
     supplemented_sha256_set = set(body.supplemented_sha256s)
     overlap_count = 0
@@ -1005,7 +1026,7 @@ async def sync_fumen_details(
 
     existing_md5_set = set(existing_by_md5.keys())
 
-    skipped_count = 0
+    skipped_count = invalid_count
     # Track ALL processed fumens (insert/update/skip) by hash key.
     # A fumen is the same if sha256 OR md5 matches. Both hashes are added when known.
     seen_hashes: set[str] = set()
@@ -1014,6 +1035,8 @@ async def sync_fumen_details(
     # Track newly inserted keys so LR2 items can skip them
     inserted_sha256s: set[str] = set()
     inserted_md5s: set[str] = set()
+    pending_by_sha256: dict[str, dict] = {}
+    pending_by_md5: dict[str, dict] = {}
 
     # Collect updates: group by NULL field pattern for bulk CASE WHEN
     # Key: frozenset of column names to update
@@ -1037,11 +1060,14 @@ async def sync_fumen_details(
         elif md5 and md5 in existing_md5_set:
             existing = existing_by_md5.get(md5)
             hash_key_type, hash_key_val = "md5", md5
-        elif sha256 and sha256 in inserted_sha256s:
-            # Intra-batch dedup: already inserted by Beatoraja in this request — not a
-            # pre-existing DB row, so don't count as skipped.
-            continue
-        elif md5 and md5 in inserted_md5s:
+        elif (sha256 and sha256 in inserted_sha256s) or (md5 and md5 in inserted_md5s):
+            # Lower-priority metadata may fill gaps in a row queued for insertion.
+            pending = pending_by_sha256.get(sha256) or pending_by_md5.get(md5)
+            fillable = ("keymode", "bpm_min") if item.client_type == "lr2" else _FILLABLE_COL_NAMES
+            for name in fillable:
+                value = getattr(item, name)
+                if pending.get(name) is None and value is not None:
+                    pending[name] = normalize_display_text(value) if name in {"title", "artist"} else value
             continue
 
         is_lr2 = item.client_type == "lr2"
@@ -1060,10 +1086,11 @@ async def sync_fumen_details(
         if existing is not None:
             if is_lr2:
                 # LR2 existing fumen: only fill keymode when server value is NULL
-                if existing.keymode is None and item.keymode is not None:
-                    cols_key = frozenset({"keymode"})
+                lr2_values = {name: getattr(item, name) for name in ("keymode", "bpm_min") if getattr(existing, name) is None and getattr(item, name) is not None}
+                if lr2_values:
+                    cols_key = frozenset(lr2_values)
                     update_groups.setdefault(cols_key, []).append(
-                        (hash_key_type, hash_key_val, {"keymode": item.keymode})
+                        (hash_key_type, hash_key_val, lr2_values)
                     )
                     # Overlap check: fumen was hash-supplemented this session and now also
                     # gets keymode filled → double-count correction needed.
@@ -1141,8 +1168,10 @@ async def sync_fumen_details(
             new_rows.append(row)
             if sha256:
                 inserted_sha256s.add(sha256)
+                pending_by_sha256[sha256] = row
             if md5:
                 inserted_md5s.add(md5)
+                pending_by_md5[md5] = row
 
     # ── Step 3: Bulk UPDATE via CASE WHEN (grouped by NULL field pattern) ──
     enriched_count = 0
@@ -1193,6 +1222,7 @@ async def sync_fumen_details(
         enriched=enriched_count,
         skipped=skipped_count,
         overlap_count=overlap_count,
+        errors=errors,
     )
 
 

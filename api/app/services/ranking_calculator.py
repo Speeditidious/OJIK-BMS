@@ -12,6 +12,7 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy import select, text
@@ -23,6 +24,8 @@ from app.services.ranking_config import (
     TableRankingConfig,
     get_effective_dans,
 )
+from app.utils.bmz_events import end_of_day, expand_bmz_history_rows, state_before
+from app.utils.client_types import judgment_family, score_eligibility_sql
 
 # ── Clear-type integer → lamp name ───────────────────────────────────────────
 # LR2 and Beatoraja share the same clear_type integer encoding.
@@ -394,27 +397,31 @@ async def compute_ranking_history_for_user(
 
     # 2. Load all user scores for this table, ordered by effective_date
     result = await db.execute(
-        text("""
+        text(f"""
             SELECT
                 us.id AS score_id,
                 us.fumen_id,
                 us.fumen_sha256, us.fumen_md5,
                 us.clear_type, us.exscore, us.rate, us.rank, us.min_bp,
-                us.client_type,
-                COALESCE(us.recorded_at, us.synced_at)::date AS effective_date
+                us.client_type, us.options,
+                COALESCE(us.recorded_at, us.synced_at) AS effective_ts
             FROM user_scores us
             WHERE us.user_id = :user_id
+              AND ({score_eligibility_sql()})
               AND us.fumen_hash_others IS NULL
               AND us.fumen_id IN (
                   SELECT fte.fumen_id
                   FROM fumen_table_entries fte
                   WHERE fte.table_id = :table_id
               )
-            ORDER BY effective_date ASC NULLS LAST
+            ORDER BY effective_ts ASC NULLS LAST, COALESCE((us.options->>'bmz_event_order')::bigint, 0), us.id
         """),
         {"user_id": str(user_id), "table_id": str(table_cfg.table_id)},
     )
-    raw_rows = result.mappings().all()
+    raw_rows = [
+        {**row, "effective_date": row["effective_ts"].date() if row["effective_ts"] else None}
+        for row in expand_bmz_history_rows([dict(row) for row in result.mappings().all()])
+    ]
 
     # 3. Group rows by effective_date
     from collections import defaultdict
@@ -550,18 +557,21 @@ async def bulk_query_best_scores(
                         WHEN us.recorded_at IS NOT NULL THEN us.recorded_at
                         WHEN us.synced_at IS NULL THEN NULL
                         WHEN u.first_synced_at IS NULL THEN us.synced_at
-                        WHEN u.first_synced_at->>us.client_type IS NULL THEN us.synced_at
-                        WHEN us.synced_at <= ((u.first_synced_at->>us.client_type)::timestamptz + {INITIAL_SYNC_SQL_INTERVAL}) THEN NULL
+                        WHEN u.first_synced_at->>(CASE WHEN LEFT(us.client_type, 4) = 'bmz_' THEN 'bmz' ELSE us.client_type END) IS NULL THEN us.synced_at
+                        WHEN us.synced_at <= ((u.first_synced_at->>(CASE WHEN LEFT(us.client_type, 4) = 'bmz_' THEN 'bmz' ELSE us.client_type END))::timestamptz + {INITIAL_SYNC_SQL_INTERVAL}) THEN NULL
                         ELSE us.synced_at
                     END AS display_recorded_at,
                     COALESCE(us.recorded_at, us.synced_at) AS latest_ts,
                     ROW_NUMBER() OVER (
                         PARTITION BY us.user_id, us.fumen_id, us.client_type
-                        ORDER BY COALESCE(us.recorded_at, us.synced_at) DESC
+                        ORDER BY COALESCE(us.recorded_at, us.synced_at) DESC,
+                                 COALESCE((us.options->>'bmz_event_order')::bigint, 0) DESC,
+                                 us.synced_at DESC
                     ) AS rn
                 FROM user_scores us
                 JOIN users u ON u.id = us.user_id
                 WHERE us.fumen_hash_others IS NULL
+                  AND ({score_eligibility_sql()})
                   {user_filter}
                   AND us.fumen_id IN (SELECT fumen_id FROM target_fumens)
             ),
@@ -706,15 +716,20 @@ async def check_dan_clearance(
 
         score_result = await db.execute(
             text(f"""
-                SELECT MAX(clear_type) AS best_clear
-                FROM user_scores
+                SELECT client_type, clear_type, options
+                FROM user_scores us
                 WHERE user_id = :user_id
+                  AND ({score_eligibility_sql()})
                   AND ({' OR '.join(conditions)})
                   {date_clause}
             """),
             params,
         )
-        best_clear = score_result.scalar_one_or_none()
+        # A historical check must not use a lamp learned after the cutoff.
+        rows = [SimpleNamespace(**row) for row in score_result.mappings().all()]
+        if as_of is not None:
+            rows = [state_before(row, end_of_day(as_of)) for row in rows]
+        best_clear = max((row.clear_type for row in rows if row.clear_type is not None), default=None)
         if best_clear is not None and best_clear >= 2:
             cleared_dans.append(dan.dan_title)
 
@@ -897,10 +912,11 @@ async def batch_check_dan_clearance(
         return {uid: None for uid in user_ids}
 
     result = await db.execute(
-        text("""
+        text(f"""
             SELECT user_id, client_type, fumen_hash_others, MAX(clear_type) AS best_clear
-            FROM user_scores
+            FROM user_scores us
             WHERE user_id = ANY(:user_ids)
+              AND ({score_eligibility_sql()})
               AND fumen_hash_others IS NOT NULL
             GROUP BY user_id, client_type, fumen_hash_others
         """),
@@ -917,7 +933,7 @@ async def batch_check_dan_clearance(
             matched = False
             if client == "lr2" and joined_md5 and stored_hash.endswith(joined_md5):
                 matched = True
-            elif client == "beatoraja" and bea_sha_list:
+            elif judgment_family(client) == "beatoraja" and bea_sha_list:
                 matched = _partial_sha256_match(stored_hash, bea_sha_list)
             if matched:
                 key = (uid, i)

@@ -1,16 +1,21 @@
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { ChevronRight } from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { guardUpdate } from "../../lib/path-lock-core.js";
+import { inferBmzLibraryPath, isBmzScorePathInProfile } from "../../lib/bmz-profile";
 import { probeForValidity, type ValidityState } from "../../lib/path-validity";
 import { pickFile, pickFolder, probePath, isTauriRuntime } from "../../tauri";
 import type { ClientConfig, ClientType } from "../../types";
 import { Badge } from "../primitives/Badge";
+import { BmzFirstSyncNote } from "./BmzFirstSyncNote";
 import { PathField } from "./PathField";
 
 const CLIENT_LABEL: Record<ClientType, string> = {
   lr2: "LR2",
   beatoraja: "Beatoraja",
+  bmz: "BMZ",
 };
 
 interface SourceFieldSpec {
@@ -20,7 +25,14 @@ interface SourceFieldSpec {
   required: boolean;
   hintKey: string;
   pickerType?: "file" | "folder";
-  validation: "lr2-score" | "lr2-song" | "beatoraja-score-dir" | "beatoraja-songdata" | "beatoraja-songinfo";
+  validation:
+    | "lr2-score"
+    | "lr2-song"
+    | "beatoraja-score-dir"
+    | "beatoraja-songdata"
+    | "beatoraja-songinfo"
+    | "bmz-score"
+    | "bmz-library";
 }
 
 const LR2_FIELDS: SourceFieldSpec[] = [
@@ -74,9 +86,31 @@ const BEATORAJA_FIELDS: SourceFieldSpec[] = [
   },
 ];
 
+const BMZ_FIELDS: SourceFieldSpec[] = [
+  {
+    labelKey: "client.source.cards.bmzScore.label",
+    pickKind: "bmz-score",
+    pathKey: "bmz_score_db_path",
+    required: false,
+    hintKey: "client.source.cards.bmzScore.hint",
+    pickerType: "file",
+    validation: "bmz-score",
+  },
+  {
+    labelKey: "client.source.cards.bmzLibrary.label",
+    pickKind: "bmz-library",
+    pathKey: "bmz_library_db_path",
+    required: false,
+    hintKey: "client.source.cards.bmzLibrary.hint",
+    pickerType: "file",
+    validation: "bmz-library",
+  },
+];
+
 const FIELDS: Record<ClientType, SourceFieldSpec[]> = {
   lr2: LR2_FIELDS,
   beatoraja: BEATORAJA_FIELDS,
+  bmz: BMZ_FIELDS,
 };
 
 export interface SourceCardProps {
@@ -84,15 +118,38 @@ export interface SourceCardProps {
   config: ClientConfig;
   onUpdate: (patch: Partial<ClientConfig>) => void;
   onPickError?: (message: string) => void;
+  /** Locks path editing (used while a sync is running). */
+  disabled?: boolean;
+  /** Dashboard only: the header becomes a disclosure toggle. The wizard omits it (always expanded). */
+  collapsible?: boolean;
+  /** Ignored unless `collapsible`. */
+  expanded?: boolean;
+  onToggleExpanded?: () => void;
 }
 
 export function SourceCard({
   client,
   config,
-  onUpdate,
+  onUpdate: rawOnUpdate,
   onPickError,
+  disabled,
+  collapsible,
+  expanded,
+  onToggleExpanded,
 }: SourceCardProps) {
   const { t } = useTranslation();
+  const bodyId = useId();
+  const isOpen = !collapsible || Boolean(expanded);
+  // Every path mutation (typing, picker, native drop, detection, library probe) goes through this guard.
+  // It reads the lock at call time, so listeners and async results created before a sync started cannot write.
+  const lockedRef = useRef(Boolean(disabled));
+  lockedRef.current = Boolean(disabled);
+  const rawUpdateRef = useRef(rawOnUpdate);
+  rawUpdateRef.current = rawOnUpdate;
+  const onUpdate = useMemo(
+    () => guardUpdate<Partial<ClientConfig>>(() => lockedRef.current, (patch) => rawUpdateRef.current(patch)),
+    [],
+  );
   const fields = FIELDS[client];
   const [isDropOver, setIsDropOver] = useState(false);
   const [activeDropKey, setActiveDropKey] = useState<string | null>(null);
@@ -117,7 +174,9 @@ export function SourceCard({
   }, [client, ...fields.map((f) => config[f.pathKey])]);
 
   const requiredKeys = fields.filter((f) => f.required).map((f) => f.pathKey);
-  const hasAllRequired = requiredKeys.every((k) => Boolean(config[k]));
+  // BMZ has no per-field "required" chip, but the card is not ready without a score.db.
+  const hasAllRequired =
+    requiredKeys.every((k) => Boolean(config[k])) && (client !== "bmz" || Boolean(config.bmz_score_db_path));
   const configuredKeys = fields.filter((f) => Boolean(config[f.pathKey])).map((f) => f.pathKey);
   const hasPathProblems = configuredKeys.some(
     (k) => {
@@ -139,9 +198,24 @@ export function SourceCard({
 
   const clientLabel = CLIENT_LABEL[client];
 
+  const libraryPath = config.bmz_library_db_path;
+  const setFieldValue = useCallback((spec: SourceFieldSpec, value: string | null) => {
+    onUpdate({ [spec.pathKey]: value } as Partial<ClientConfig>);
+    // Optional convenience only (never validation): when the picked score.db sits in the standard
+    // <data>/profiles/<ID>/ layout, also fill the shared library.db next to profiles/ if it exists.
+    // Other layouts stay valid; the user picks library.db manually.
+    if (spec.pathKey !== "bmz_score_db_path" || !value || libraryPath) return;
+    if (!isBmzScorePathInProfile(value)) return;
+    const inferred = inferBmzLibraryPath(value);
+    if (!inferred) return;
+    void probePath(inferred).then((probe) => {
+      if (probe?.exists && probe.kind === "file") onUpdate({ bmz_library_db_path: inferred });
+    });
+  }, [onUpdate, libraryPath]);
+
   const handleFieldDrop = useCallback((spec: SourceFieldSpec, hint: string) => {
-    onUpdate({ [spec.pathKey]: hint } as Partial<ClientConfig>);
-  }, [onUpdate]);
+    setFieldValue(spec, hint);
+  }, [setFieldValue]);
 
   const getDropKeyFromPosition = useCallback((position: { x: number; y: number }): string | null => {
     const ratio = window.devicePixelRatio || 1;
@@ -215,16 +289,50 @@ export function SourceCard({
           ? await pickFolder(spec.pickKind)
           : await pickFile(spec.pickKind);
       if (!result) return;
-      onUpdate({ [spec.pathKey]: result } as Partial<ClientConfig>);
+      setFieldValue(spec, result);
     } catch (err) {
       onPickError?.(err instanceof Error ? err.message : String(err));
     }
   }
 
+  const body = (
+    <>
+      {collapsible ? (
+        <div className="source-card-status">
+          <Badge tone={statusTone}>{statusLabel}</Badge>
+        </div>
+      ) : null}
+
+      {client === "bmz" && !config.bmz_last_synced_at ? <BmzFirstSyncNote /> : null}
+
+      <div className="source-card-paths">
+        {fields.map((field) => (
+          <PathField
+            key={field.pathKey as string}
+            label={t(field.labelKey)}
+            value={(config[field.pathKey] as string) ?? ""}
+            inputName={`ojik-${field.pathKey as string}`}
+            onChange={(next) =>
+              setFieldValue(field, next || null)
+            }
+            onBrowse={() => handleBrowse(field)}
+            onDrop={(hint) => handleFieldDrop(field, hint)}
+            dropTargetKey={field.pathKey as string}
+            dropOver={activeDropKey === field.pathKey}
+            required={field.required}
+            hint={t(field.hintKey)}
+            validity={validityMap[field.pathKey as string] ?? null}
+            disabled={disabled}
+          />
+        ))}
+      </div>
+    </>
+  );
+
   return (
     <article
       ref={cardRef}
-      className={`source-card${isDropOver ? " is-drop-over" : ""}`}
+      className={`source-card${collapsible ? " is-collapsible" : ""}${isDropOver && isOpen ? " is-drop-over" : ""}`}
       onDragOver={(e) => {
         e.preventDefault();
         setIsDropOver(true);
@@ -236,34 +344,28 @@ export function SourceCard({
         // Drop on the whole card without a specific target field is ignored.
       }}
     >
-      <header className="source-card-hd">
-        <div className="source-card-title">
-          {clientLabel}
-        </div>
-        <Badge tone={statusTone}>{statusLabel}</Badge>
-      </header>
-
-      <div className="source-card-paths">
-        {fields.map((field) => (
-          <PathField
-            key={field.pathKey as string}
-            label={t(field.labelKey)}
-            value={(config[field.pathKey] as string) ?? ""}
-            inputName={`ojik-${field.pathKey as string}`}
-            onChange={(next) =>
-              onUpdate({ [field.pathKey]: next || null } as Partial<ClientConfig>)
-            }
-            onBrowse={() => handleBrowse(field)}
-            onDrop={(hint) => handleFieldDrop(field, hint)}
-            dropTargetKey={field.pathKey as string}
-            dropOver={activeDropKey === field.pathKey}
-            required={field.required}
-            hint={t(field.hintKey)}
-            validity={validityMap[field.pathKey as string] ?? null}
-          />
-        ))}
+      {collapsible ? (
+        <h3 className="source-card-hd-wrap">
+          <button
+            type="button"
+            className="source-card-toggle"
+            aria-expanded={isOpen}
+            aria-controls={bodyId}
+            onClick={onToggleExpanded}
+          >
+            <span className="source-card-title">{clientLabel}</span>
+            <ChevronRight size={16} aria-hidden="true" className="source-card-chevron" />
+          </button>
+        </h3>
+      ) : (
+        <header className="source-card-hd">
+          <div className="source-card-title">{clientLabel}</div>
+          <Badge tone={statusTone}>{statusLabel}</Badge>
+        </header>
+      )}
+      <div id={bodyId} className="source-card-body" hidden={!isOpen}>
+        {body}
       </div>
-
     </article>
   );
 }
@@ -297,6 +399,15 @@ async function validateSourcePath(path: string | null, spec: SourceFieldSpec): P
     case "beatoraja-songdata":
       if (base.kind !== "file") return invalid(base, "client.source.validation.fileRequired");
       if (name !== "songdata.db") return invalid(base, "client.source.validation.exactFileNameRequired:songdata.db");
+      return base;
+    case "bmz-score":
+      if (base.kind !== "file") return invalid(base, "client.source.validation.fileRequired");
+      if (name !== "score.db") return invalid(base, "client.source.validation.exactFileNameRequired:score.db");
+      // Filename-only validation, like the other pickers: parent folder names are never enforced.
+      return base;
+    case "bmz-library":
+      if (base.kind !== "file") return invalid(base, "client.source.validation.fileRequired");
+      if (name !== "library.db") return invalid(base, "client.source.validation.exactFileNameRequired:library.db");
       return base;
     case "beatoraja-songinfo":
       if (base.kind !== "file") return invalid(base, "client.source.validation.fileRequired");
