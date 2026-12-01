@@ -5,6 +5,8 @@ import uuid
 from datetime import date, datetime
 
 from sqlalchemy import (
+    BigInteger,
+    Boolean,
     Date,
     DateTime,
     Double,
@@ -12,6 +14,7 @@ from sqlalchemy import (
     Integer,
     SmallInteger,
     String,
+    Text,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -47,6 +50,40 @@ class UserRanking(Base):
     calculated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("now()")
     )
+    source_version: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+
+class UserRankingRecalcState(Base):
+    """Durable input-generation and pending-scope state for a user."""
+
+    __tablename__ = "user_ranking_recalc_state"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    requested_version: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    completed_version: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    applied_version: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    published_version: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    dirty_from: Mapped[date | None] = mapped_column(Date, nullable=True)
+    affected_table_ids: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    force_full: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    legacy: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    last_change_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+
+
+class RankingContentRevision(Base):
+    """Per-table ranking content revision advanced by shared-content writers.
+
+    No foreign key to ``difficulty_tables`` by design: writers lock these rows
+    as their final step and must not take parent-row locks.
+    """
+
+    __tablename__ = "ranking_content_revisions"
+
+    table_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    revision: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    content_digest: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
 
 
 class UserTableRatingCheckpoint(Base):
@@ -133,3 +170,5 @@ class UserRatingDerivedState(Base):
     rebuilt_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("now()")
     )
+    source_version: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    rating_content_revision: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

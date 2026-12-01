@@ -4,6 +4,7 @@ import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { RatingPendingNote } from "@/components/dashboard/RatingPendingNote";
 import { HeatmapDay, CourseActivityItem } from "@/hooks/use-analysis";
 import { localeFromLanguage } from "@/lib/i18n/locale";
 import { isFirstSyncDate, visibleFirstSyncDates, type FirstSyncDates } from "@/lib/client-types";
@@ -25,6 +26,7 @@ interface ActivityCalendarProps {
   courseData?: CourseActivityItem[];
   ratingUpdatesData?: Array<{ date: string; count: number }>;
   ratingUpdatesPending?: boolean;
+  ratingUpdatesDelayed?: boolean;
   /** Set of dates (YYYY-MM-DD) that have a note — drives the note icon. */
   noteDates?: Set<string>;
   /** Render the note icon/popover for a given date. Called when noteDates has the date. */
@@ -123,6 +125,7 @@ export function ActivityCalendar({
   courseData,
   ratingUpdatesData,
   ratingUpdatesPending = false,
+  ratingUpdatesDelayed = false,
   noteDates,
   renderNoteIndicator,
 }: ActivityCalendarProps) {
@@ -287,11 +290,7 @@ export function ActivityCalendar({
         ))}
       </div>
 
-      {ratingUpdatesPending && (
-        <p className="text-label text-muted-foreground">
-          {t("dashboard.activity.ratingUpdatesPending")}
-        </p>
-      )}
+      {ratingUpdatesPending && <RatingPendingNote delayed={ratingUpdatesDelayed} />}
 
       {/* Date grid */}
       <div className="grid grid-cols-7 gap-1">

@@ -713,6 +713,17 @@ async def test_rating_contribution_router_returns_snapshot_metadata(monkeypatch)
     version_result_2.scalar_one_or_none.return_value = None
     db.execute = AsyncMock(side_effect=[symbol_result, version_result_1, version_result_2])
 
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    db.get = AsyncMock(return_value=None)
+
+    @asynccontextmanager
+    async def snapshot(*_args):
+        yield db, SimpleNamespace(requested_version=1, published_version=0), user, SimpleNamespace(symbol="★", rating_content_revision=0)
+
+    monkeypatch.setattr("app.routers.rankings._published_history_status", AsyncMock())
+    monkeypatch.setattr("app.services.recalc_generation.live_read_snapshot", snapshot)
     with patch("app.routers.rankings._get_config_or_503", return_value=mock_config), \
          patch("app.routers.rankings.build_user_contribution_rows_at_date", new=AsyncMock(side_effect=fake_build_at_date)), \
          patch("app.routers.rankings._CONTRIBUTION_CACHE", {}):

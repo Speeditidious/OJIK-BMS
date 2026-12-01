@@ -80,9 +80,11 @@ function DayStatCard({
 interface DayStatGridProps {
   daySummary: DaySummaryData;
   className?: string;
+  /** While true, a zero rating-update count is unknown rather than final. */
+  ratingUpdatesPending?: boolean;
 }
 
-export function DayStatGrid({ daySummary, className }: DayStatGridProps) {
+export function DayStatGrid({ daySummary, className, ratingUpdatesPending = false }: DayStatGridProps) {
   const { t } = useTranslation();
   const playCountUncertainTooltip =
     daySummary.play_count_uncertain_reason === "unsynced_date"
@@ -114,7 +116,7 @@ export function DayStatGrid({ daySummary, className }: DayStatGridProps) {
         />
         <DayStatCard
           title={t("dashboard.dayDetail.ratingUpdates")}
-          value={`${daySummary.rating_updates ?? 0}`}
+          value={ratingUpdatesPending && !daySummary.rating_updates ? "…" : `${daySummary.rating_updates ?? 0}`}
           icon={Trophy}
           accentVar="var(--chart-rating)"
         />

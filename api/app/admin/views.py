@@ -42,7 +42,9 @@ from app.models.notification import (
     NotificationUserState,
 )
 from app.models.ranking import (
+    RankingContentRevision,
     UserRanking,
+    UserRankingRecalcState,
     UserRatingDerivedState,
     UserRatingUpdateDaily,
     UserTableRatingCheckpoint,
@@ -156,6 +158,19 @@ async def _reset_user_play_data(db, uid: uuid.UUID, client_type: str | None = No
     )
 
 
+async def _reset_users_and_request_rebuild(db, user_ids: list[uuid.UUID], client_type: str | None = None) -> None:
+    """Reset play data and record a durable full ranking rebuild in the same transaction.
+
+    Deleting scores is an input change: without a new generation the worker
+    would consider the published (now stale) result current.
+    """
+    from app.services.recalc_generation import request_full
+
+    for uid in user_ids:
+        await _reset_user_play_data(db, uid, client_type)
+        await request_full(db, uid)
+
+
 def _queue_user_ranking_recalculation(user_ids: list[uuid.UUID]) -> None:
     """Queue ranking recalculation after admin play-data reset."""
     if not user_ids:
@@ -175,10 +190,10 @@ class UserAdmin(ModelView, model=User):
     name = "User"
     name_plural = "Users"
     icon = "fa-solid fa-user"
-    column_list = [User.id, User.username, User.is_active, User.is_admin, User.created_at]
+    column_list = [User.id, User.username, User.is_active, User.is_admin, User.sync_cache_version, User.created_at]
     column_searchable_list = [User.username]
     column_sortable_list = [User.username, User.created_at, User.is_active, User.is_admin]
-    form_excluded_columns = [User.oauth_accounts]
+    form_excluded_columns = [User.oauth_accounts, User.sync_cache_version]
     can_delete = False  # Deleting a user triggers cascades across all score tables
 
     @action(
@@ -199,8 +214,7 @@ class UserAdmin(ModelView, model=User):
 
         if user_ids:
             async with AsyncSessionLocal() as db:
-                for uid in user_ids:
-                    await _reset_user_play_data(db, uid)
+                await _reset_users_and_request_rebuild(db, user_ids)
                 await db.commit()
             _queue_user_ranking_recalculation(user_ids)
 
@@ -225,8 +239,7 @@ class UserAdmin(ModelView, model=User):
 
         if user_ids:
             async with AsyncSessionLocal() as db:
-                for uid in user_ids:
-                    await _reset_user_play_data(db, uid, "lr2")
+                await _reset_users_and_request_rebuild(db, user_ids, "lr2")
                 await db.commit()
             _queue_user_ranking_recalculation(user_ids)
 
@@ -251,8 +264,7 @@ class UserAdmin(ModelView, model=User):
 
         if user_ids:
             async with AsyncSessionLocal() as db:
-                for uid in user_ids:
-                    await _reset_user_play_data(db, uid, "beatoraja")
+                await _reset_users_and_request_rebuild(db, user_ids, "beatoraja")
                 await db.commit()
             _queue_user_ranking_recalculation(user_ids)
 
@@ -1417,6 +1429,7 @@ class UserRankingAdmin(ModelView, model=UserRanking):
         UserRanking.rating_norm,
         UserRanking.dan_title,
         UserRanking.calculated_at,
+        UserRanking.source_version,
     ]
     column_sortable_list = [
         UserRanking.exp,
@@ -1427,6 +1440,36 @@ class UserRankingAdmin(ModelView, model=UserRanking):
     column_searchable_list = [UserRanking.dan_title]
     can_create = False  # 계산 파이프라인으로만 생성
     can_edit = False    # 수동 수정은 데이터 정합성 파괴 위험
+
+
+class UserRankingRecalcStateAdmin(ModelView, model=UserRankingRecalcState):
+    name = "Ranking Recalculation State"
+    name_plural = "Ranking Recalculation States"
+    icon = "fa-solid fa-arrows-rotate"
+    column_list = [UserRankingRecalcState.user_id, UserRankingRecalcState.requested_version,
+                   UserRankingRecalcState.completed_version, UserRankingRecalcState.applied_version,
+                   UserRankingRecalcState.published_version,
+                   UserRankingRecalcState.dirty_from, UserRankingRecalcState.affected_table_ids,
+                   UserRankingRecalcState.force_full, UserRankingRecalcState.legacy, UserRankingRecalcState.last_change_at,
+                   UserRankingRecalcState.next_retry_at]
+    can_create = False
+    can_edit = False
+    can_delete = False
+
+
+class RankingContentRevisionAdmin(ModelView, model=RankingContentRevision):
+    name = "Ranking Content Revision"
+    name_plural = "Ranking Content Revisions"
+    icon = "fa-solid fa-code-branch"
+    column_list = [
+        RankingContentRevision.table_id,
+        RankingContentRevision.revision,
+        RankingContentRevision.content_digest,
+        RankingContentRevision.updated_at,
+    ]
+    can_create = False
+    can_edit = False    # Writers advance revisions transactionally with content changes
+    can_delete = False
 
 
 class UserTableRatingCheckpointAdmin(ModelView, model=UserTableRatingCheckpoint):
@@ -1551,6 +1594,8 @@ class UserRatingDerivedStateAdmin(ModelView, model=UserRatingDerivedState):
         UserRatingDerivedState.config_fingerprint,
         UserRatingDerivedState.last_rebuilt_effective_date,
         UserRatingDerivedState.rebuilt_at,
+        UserRatingDerivedState.source_version,
+        UserRatingDerivedState.rating_content_revision,
     ]
     column_searchable_list = [
         UserRatingDerivedState.user_id,

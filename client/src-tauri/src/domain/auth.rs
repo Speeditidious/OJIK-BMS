@@ -66,6 +66,34 @@ pub fn reauth_required_error() -> anyhow::Error {
     anyhow!("{REAUTH_REQUIRED_TAG}: 로그인 세션이 만료되었습니다. 다시 로그인해주세요.")
 }
 
+/// Marker error: the stored credentials now belong to another account than
+/// the one a running sync is bound to (logout/login during the sync).
+pub const ACCOUNT_CHANGED_TAG: &str = "AUTH_ACCOUNT_CHANGED";
+
+pub fn account_changed_error() -> anyhow::Error {
+    anyhow!("{ACCOUNT_CHANGED_TAG}: credentials switched to another account during sync")
+}
+
+pub fn is_account_changed(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.to_string().contains(ACCOUNT_CHANGED_TAG))
+}
+
+/// Account a server-issued (access or refresh) JWT authenticates as: its
+/// `sub` claim, which the server sets to the user id. The signature is not
+/// checked here; the server rejects forged tokens, so a request carrying a
+/// token is processed as at most this account.
+pub fn token_subject(token: &str) -> Option<String> {
+    let payload = token.split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    let subject = value.get("sub")?.as_str()?.trim();
+    (!subject.is_empty()).then(|| subject.to_ascii_lowercase())
+}
+
 /// Refresh tokens before a sync if the refresh token is close to expiring.
 ///
 /// Returns `Ok(true)` when the session is usable after the check and `Ok(false)`

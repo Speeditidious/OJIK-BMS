@@ -124,7 +124,7 @@ async def test_old_derived_import_counts_are_not_fresh(db_session, monkeypatch):
     for ddl in [
         "CREATE TABLE user_rankings (user_id CHAR(32), table_id CHAR(32), calculated_at DATETIME)",
         "CREATE TABLE user_table_rating_checkpoints (user_id CHAR(32), table_id CHAR(32), effective_date DATE)",
-        "CREATE TABLE user_rating_derived_state (user_id CHAR(32), table_id CHAR(32), schema_version INTEGER, config_fingerprint TEXT, last_rebuilt_effective_date DATE, rebuilt_at DATETIME)",
+        "CREATE TABLE user_rating_derived_state (user_id CHAR(32), table_id CHAR(32), schema_version INTEGER, config_fingerprint TEXT, last_rebuilt_effective_date DATE, rebuilt_at DATETIME, source_version INTEGER, rating_content_revision INTEGER)",
     ]:
         await db_session.execute(sa.text(ddl))
     db_session.add(UserScore(id=uuid.uuid4(), user_id=user_id, client_type="bmz_beatoraja", options={"source_kinds": ["Lr2"]}, synced_at=datetime(2026, 11, 20, tzinfo=UTC)))
@@ -195,18 +195,24 @@ async def test_import_only_day_has_no_activity_or_day_summary_events(db_session,
 
 async def _sync_bmz(payload, user, db_session, queue_calls=None):
     """Run real score ingestion in SQLite, adapting PostgreSQL-only bookkeeping."""
+    import asyncio
+
     from unittest.mock import MagicMock, patch
     from app.routers import sync
     execute = db_session.execute
     async def execute_without_first_sync_metadata(statement, *args, **kwargs):
         if str(statement).lstrip().startswith("UPDATE users"):
-            return None
+            return SimpleNamespace(rowcount=0)
         return await execute(statement, *args, **kwargs)
     async def same_day_rows(user_id, sha256s, md5s, dates, db):
         rows = (await db.execute(sa.select(UserScore).where(UserScore.user_id == user_id).order_by(UserScore.recorded_at))).scalars().all()
         return {(row.fumen_sha256 or row.fumen_md5, row.client_type, row.recorded_at.date()): row for row in rows if row.recorded_at and row.recorded_at.date() in dates and client_types.is_eligible_score(row.client_type, row.options)}
     with patch.object(db_session, "execute", execute_without_first_sync_metadata), patch.object(sync, "_fetch_same_day_rows", same_day_rows), patch("app.tasks.ranking_calculator.recalculate_user_rankings.delay", MagicMock()) as queued:
         result = await sync.sync_data(payload, debug=False, current_user=user, db=db_session)
+        # Dispatch now runs off-loop; observe its completion before counting
+        # calls and before the broker mock leaves scope.
+        if sync._READ_WAKEUP_TASKS:
+            await asyncio.gather(*list(sync._READ_WAKEUP_TASKS))
         if queue_calls is not None:
             queue_calls.append(queued.call_count)
         return result
@@ -351,7 +357,7 @@ async def test_derived_freshness_keeps_legacy_and_accepts_current_bmz_schema(db_
     for ddl in [
         "CREATE TABLE user_rankings (user_id CHAR(32), table_id CHAR(32), calculated_at DATETIME)",
         "CREATE TABLE user_table_rating_checkpoints (user_id CHAR(32), table_id CHAR(32), effective_date DATE)",
-        "CREATE TABLE user_rating_derived_state (user_id CHAR(32), table_id CHAR(32), schema_version INTEGER, config_fingerprint TEXT, last_rebuilt_effective_date DATE, rebuilt_at DATETIME)",
+        "CREATE TABLE user_rating_derived_state (user_id CHAR(32), table_id CHAR(32), schema_version INTEGER, config_fingerprint TEXT, last_rebuilt_effective_date DATE, rebuilt_at DATETIME, source_version INTEGER, rating_content_revision INTEGER)",
     ]:
         await db_session.execute(sa.text(ddl))
     config = SimpleNamespace(exp_level_step=100, tables=[])

@@ -25,6 +25,8 @@ pub struct ClientConfig {
     pub bmz_last_history_id: Option<i64>,
     pub bmz_last_course_id: Option<i64>,
     pub bmz_last_synced_at: Option<String>,
+    /// Account/server/source/profile scope the BMZ checkpoint was earned in.
+    pub bmz_checkpoint_scope: Option<String>,
     pub last_synced_at: Option<String>,
     pub client_types: Vec<String>,
     pub refresh_token_expire_days: u32,
@@ -58,6 +60,7 @@ impl Default for ClientConfig {
             bmz_last_history_id: None,
             bmz_last_course_id: None,
             bmz_last_synced_at: None,
+            bmz_checkpoint_scope: None,
             last_synced_at: None,
             client_types: vec![
                 "lr2".to_string(),

@@ -1,5 +1,10 @@
-import { useQuery } from "@tanstack/react-query";
+import { replaceEqualDeep, useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import {
+  retainActivitySeries,
+  retainAggregatedRatingUpdates,
+  retainRecentUpdates,
+} from "@/lib/dashboard-sync-core.mjs";
 import { useLevelDisplayPrefs } from "@/hooks/use-preferences";
 import type { RatingBreakdownResponse } from "@/lib/ranking-types";
 import type { ScoreUpdatesResponse } from "@/types";
@@ -29,6 +34,7 @@ export interface HeatmapDay {
 
 export interface ActivityHeatmapResponse {
   year: number;
+  pending?: boolean;
   rating_updates_pending?: boolean;
   data: HeatmapDay[];
 }
@@ -45,6 +51,7 @@ export interface ActivityBarResponse {
   days?: number;
   from?: string;
   to?: string;
+  pending?: boolean;
   rating_updates_pending?: boolean;
   data: ActivityDay[];
 }
@@ -94,6 +101,8 @@ export interface RecentUpdatesResponse {
   updates: RecentUpdate[];
   day_summary: DaySummary | null;
   rating_update_tables?: AggregatedRatingUpdateTable[];
+  pending?: boolean;
+  rating_updates_pending?: boolean;
 }
 
 export interface RatingUpdateEntry {
@@ -143,10 +152,14 @@ export interface AggregatedRatingUpdatesResponse {
   count?: number;
   dates?: AggregatedRatingUpdateDay[];
   tables?: AggregatedRatingUpdateTable[];
+  pending?: boolean;
+  rating_updates_pending?: boolean;
 }
 
 export interface RatingUpdateStatusResponse {
   pending: boolean;
+  generation_identity?: string | number | null;
+  published_version?: number;
   data: AggregatedRatingUpdateDay[];
 }
 
@@ -233,6 +246,10 @@ export function useActivityHeatmap(
       if (userId) params.set("user_id", userId);
       return api.get<ActivityHeatmapResponse>(`/analysis/heatmap?${params}`);
     },
+    structuralSharing: (previous, next) => replaceEqualDeep(
+      previous,
+      retainActivitySeries(previous as ActivityHeatmapResponse | undefined, next as ActivityHeatmapResponse),
+    ),
     enabled,
     staleTime: 30 * 60 * 1000, // 30 min — historical data
   });
@@ -276,6 +293,10 @@ export function useActivityBar(argsOrDays: ActivityBarArgs | number = {}, client
       if (userId) params.set("user_id", userId);
       return api.get<ActivityBarResponse>(`/analysis/activity?${params}`);
     },
+    structuralSharing: (previous, next) => replaceEqualDeep(
+      previous,
+      retainActivitySeries(previous as ActivityBarResponse | undefined, next as ActivityBarResponse),
+    ),
     enabled,
     staleTime: 60 * 1000, // 1 min
     placeholderData: (prev) => prev,
@@ -300,30 +321,11 @@ export function useRecentUpdates(
       if (userId) params.set("user_id", userId);
       return api.get<RecentUpdatesResponse>(`/analysis/recent-updates?${params}`);
     },
+    structuralSharing: (previous, next) => replaceEqualDeep(
+      previous,
+      retainRecentUpdates(previous as RecentUpdatesResponse | undefined, next as RecentUpdatesResponse),
+    ),
     staleTime: 2 * 60 * 1000, // 2 min — more volatile
-  });
-}
-
-export function useRatingUpdateStatus(
-  from: string,
-  to: string,
-  userId?: string,
-  enabled: boolean = true,
-) {
-  return useQuery({
-    queryKey: ["analysis", "rating-update-status", from, to, userId ?? null],
-    queryFn: () => {
-      const params = new URLSearchParams({ from, to });
-      if (userId) params.set("user_id", userId);
-      return api.get<RatingUpdateStatusResponse>(`/analysis/rating-update-status?${params}`);
-    },
-    enabled,
-    refetchInterval: (query) => {
-      const data = query.state.data as RatingUpdateStatusResponse | undefined;
-      return data?.pending ? 3000 : false;
-    },
-    staleTime: 0,
-    gcTime: 5 * 60 * 1000,
   });
 }
 
@@ -386,6 +388,13 @@ export function useAggregatedRatingUpdates({ year, days, date, from, to, userId,
         `/analysis/rating-updates/aggregated?${params.toString()}`,
       );
     },
+    structuralSharing: (previous, next) => replaceEqualDeep(
+      previous,
+      retainAggregatedRatingUpdates(
+        previous as AggregatedRatingUpdatesResponse | undefined,
+        next as AggregatedRatingUpdatesResponse,
+      ),
+    ),
     enabled: enabled && (
       hasRange
         ? true
@@ -404,8 +413,8 @@ interface RatingBreakdownParams {
   enabled?: boolean;
 }
 
-export function useRatingBreakdown({ tableSlug, date, userId, enabled = true }: RatingBreakdownParams) {
-  return useQuery({
+export function ratingBreakdownQueryOptions(tableSlug: string | null, date?: string, userId?: string) {
+  return {
     queryKey: ["analysis", "rating-breakdown", tableSlug, date ?? null, userId ?? null],
     queryFn: () => {
       const params = new URLSearchParams({ table_slug: tableSlug!, date: date! });
@@ -414,8 +423,14 @@ export function useRatingBreakdown({ tableSlug, date, userId, enabled = true }: 
         `/analysis/rating-breakdown?${params.toString()}`,
       );
     },
-    enabled: enabled && !!tableSlug && !!date,
     staleTime: 5 * 60 * 1000,
+  };
+}
+
+export function useRatingBreakdown({ tableSlug, date, userId, enabled = true }: RatingBreakdownParams) {
+  return useQuery({
+    ...ratingBreakdownQueryOptions(tableSlug, date, userId),
+    enabled: enabled && !!tableSlug && !!date,
   });
 }
 

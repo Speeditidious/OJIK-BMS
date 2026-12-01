@@ -34,6 +34,8 @@ class _FakeDb:
     def __init__(self) -> None:
         self.rows: list[Course] = []
         self.flush_count = 0
+        # Session-scoped content-revision candidates (see app.services.ranking_content).
+        self.info: dict = {}
 
     async def execute(self, _statement):
         return _Result(self.rows)

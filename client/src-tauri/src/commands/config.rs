@@ -42,6 +42,7 @@ fn merge_ui_config(mut incoming: ClientConfig, current: &ClientConfig) -> Client
     incoming.bmz_last_history_id = current.bmz_last_history_id;
     incoming.bmz_last_course_id = current.bmz_last_course_id;
     incoming.bmz_last_synced_at = current.bmz_last_synced_at.clone();
+    incoming.bmz_checkpoint_scope = current.bmz_checkpoint_scope.clone();
     incoming.last_synced_at = current.last_synced_at.clone();
     incoming
 }
@@ -145,6 +146,7 @@ mod tests {
             bmz_last_history_id: Some(30),
             bmz_last_course_id: Some(4),
             bmz_last_synced_at: Some("2026-11-23T01:00:00Z".to_string()),
+            bmz_checkpoint_scope: Some("scope-of-account".to_string()),
             last_synced_at: Some("2026-11-23T01:00:00Z".to_string()),
             ..Default::default()
         };
@@ -160,5 +162,6 @@ mod tests {
         assert_eq!(merged.bmz_last_course_id, Some(4));
         assert_eq!(merged.bmz_last_synced_at, current.bmz_last_synced_at);
         assert_eq!(merged.last_synced_at, current.last_synced_at);
+        assert_eq!(merged.bmz_checkpoint_scope, current.bmz_checkpoint_scope);
     }
 }

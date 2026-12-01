@@ -7,7 +7,9 @@ Called by Celery tasks (post-sync single-user) and daily bulk recalculation.
 """
 from __future__ import annotations
 
+import functools
 import math
+import re
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
@@ -648,20 +650,128 @@ def _partial_sha256_match(stored: str, sha_list: list[str | None]) -> bool:
     return True
 
 
+@dataclass
+class DanClearanceInputs:
+    """Everything ``check_dan_clearance`` reads for one user, loaded once.
+
+    ``courses`` holds active courses keyed by ``(source_table_id, name)``;
+    ``rows`` the user's eligible course rows as ``(fumen_hash_others, clear_type)``.
+    Load it inside the same snapshot as the calculation that uses it.
+    """
+
+    courses: dict[tuple[uuid.UUID, str], list[Any]]
+    rows: list[tuple[str, int | None]]
+
+
+async def load_dan_clearance_inputs(user_id: uuid.UUID, db: AsyncSession) -> DanClearanceInputs:
+    """Two queries replacing two per dan course of ``check_dan_clearance``."""
+    from app.models.course import Course
+
+    courses: dict[tuple[uuid.UUID, str], list[Any]] = defaultdict(list)
+    for course in (await db.execute(select(Course).where(Course.is_active.is_(True)))).scalars():
+        courses[(course.source_table_id, course.name)].append(course)
+    result = await db.execute(
+        text(f"""
+            SELECT fumen_hash_others, clear_type
+            FROM user_scores us
+            WHERE user_id = :user_id
+              AND ({score_eligibility_sql()})
+              AND fumen_hash_others IS NOT NULL
+        """),
+        {"user_id": str(user_id)},
+    )
+    return DanClearanceInputs(courses=dict(courses), rows=[tuple(row) for row in result.all()])
+
+
+@functools.lru_cache(maxsize=4096)
+def _like_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a PostgreSQL LIKE pattern (default ``\\`` escape) to a regex."""
+    parts: list[str] = []
+    chars = iter(pattern)
+    for char in chars:
+        if char == "\\":
+            escaped = next(chars, None)
+            if escaped is None:
+                raise ValueError("LIKE pattern must not end with escape character")
+            parts.append(re.escape(escaped))
+        elif char == "%":
+            parts.append(".*")
+        elif char == "_":
+            parts.append(".")
+        else:
+            parts.append(re.escape(char))
+    return re.compile("".join(parts), re.DOTALL)
+
+
+def _sql_like(value: str, pattern: str) -> bool:
+    return _like_regex(pattern).fullmatch(value) is not None
+
+
+def _dan_clearance_from_inputs(
+    dans: list[Any], table_cfg: TableRankingConfig, config: RankingConfig, inputs: DanClearanceInputs,
+) -> str | None:
+    """In-memory form of ``check_dan_clearance`` (as_of=None) with identical predicates."""
+    from sqlalchemy.exc import MultipleResultsFound
+
+    cleared_dans: list[str] = []
+    for dan in dans:
+        source_slug = dan.source_table or table_cfg.slug
+        source_cfg = config.get_table_by_slug(source_slug)
+        source_table_id = source_cfg.table_id if source_cfg else table_cfg.table_id
+        matches = inputs.courses.get((source_table_id, dan.course_name), [])
+        if len(matches) > 1:
+            # Same failure as scalar_one_or_none() on duplicate active courses.
+            raise MultipleResultsFound("Multiple rows were found when one or none was required")
+        course = matches[0] if matches else None
+        if course is None:
+            continue
+        md5_list = course.md5_list or []
+        if not md5_list:
+            continue
+        joined_md5 = "".join(str(m) for m in md5_list if m)
+        sha256_list = course.sha256_list or []
+        bea_pattern: str | None = None
+        if sha256_list and len(sha256_list) == len(md5_list) and any(s for s in sha256_list):
+            bea_pattern = "".join(s if s else "_" * 64 for s in sha256_list)
+        patterns = ([f"%{joined_md5}"] if joined_md5 else []) + ([bea_pattern] if bea_pattern else [])
+        if not patterns:
+            continue
+        best_clear = max(
+            (clear for stored, clear in inputs.rows
+             if clear is not None and any(_sql_like(stored, pattern) for pattern in patterns)),
+            default=None,
+        )
+        if best_clear is not None and best_clear >= 2:
+            cleared_dans.append(dan.dan_title)
+    if not cleared_dans:
+        return None
+    cleared_set = set(cleared_dans)
+    candidates = [d for d in dans if d.dan_title in cleared_set]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda d: d.priority).dan_title
+
+
 async def check_dan_clearance(
     user_id: uuid.UUID,
     table_cfg: TableRankingConfig,
     config: RankingConfig,
     db: AsyncSession,
     as_of: date | None = None,
+    inputs: DanClearanceInputs | None = None,
 ) -> str | None:
     """Return the highest-priority cleared dan_title for a user, or None.
 
     When as_of is provided, only scores with effective date <= as_of are considered.
+    ``inputs`` (current checks only) reuses rows prefetched by
+    ``load_dan_clearance_inputs`` in the caller's snapshot instead of two
+    queries per dan course.
     """
     dans = get_effective_dans(table_cfg, config)
     if not dans:
         return None
+    if inputs is not None and as_of is None:
+        return _dan_clearance_from_inputs(dans, table_cfg, config, inputs)
 
     from app.models.course import Course
 

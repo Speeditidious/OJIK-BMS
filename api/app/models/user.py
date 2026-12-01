@@ -1,6 +1,6 @@
 import uuid
 
-from sqlalchemy import Boolean, ForeignKey, String, text
+from sqlalchemy import Boolean, ForeignKey, Integer, String, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -22,6 +22,7 @@ class User(Base, TimestampMixin):
     avatar_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     first_synced_at: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     preferences: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    sync_cache_version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
 
     # Relationships
     oauth_accounts: Mapped[list["OAuthAccount"]] = relationship(

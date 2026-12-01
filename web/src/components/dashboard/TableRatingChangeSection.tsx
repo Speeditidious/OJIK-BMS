@@ -2,12 +2,11 @@
 
 import { useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useRatingBreakdown } from "@/hooks/use-analysis";
 import { RatingExpProgressBar } from "@/components/ranking/RatingExpProgressBar";
 import { RatingContributionGrid } from "@/components/ranking/RatingContributionGrid";
 import { RatingCalculatorDialog } from "@/components/ranking/RatingCalculatorDialog";
 import { GoalSetupDialog } from "@/components/goals/GoalSetupDialog";
-import type { RankingContributionEntry } from "@/lib/ranking-types";
+import type { RankingContributionEntry, RatingBreakdownResponse } from "@/lib/ranking-types";
 import type { GoalDraft } from "@/lib/goal-types";
 import { getDayStatRatingContributionEntries } from "@/lib/rating-detail-display-core.mjs";
 import { shouldShowRatingChangeTable } from "@/lib/day-stat-sheet-export-core.mjs";
@@ -21,13 +20,14 @@ function formatSigned(v: number, decimals = 3): string {
 interface TableRatingChangeSectionProps {
   tableSlug: string;
   tableDisplayName: string;
-  date: string;
+  /** Supplied by the sheet so that all tables come from one coherent generation. */
+  data: RatingBreakdownResponse | undefined;
+  isLoading: boolean;
   userId: string;
   showExpInfo: boolean;
   showRatingInfo?: boolean;
   ratingOrder?: ("exp_info" | "rating_info")[];
   displayMode?: "rating" | "bmsforce" | "exp";
-  enabled?: boolean;
   /** Whether the viewer is the sheet owner — gates write actions (e.g. the calculator's readonly mode). */
   isOwner?: boolean;
 }
@@ -35,17 +35,16 @@ interface TableRatingChangeSectionProps {
 export function TableRatingChangeSection({
   tableSlug,
   tableDisplayName,
-  date,
+  data,
+  isLoading,
   userId,
   showExpInfo,
   showRatingInfo = true,
   ratingOrder = ["exp_info", "rating_info"],
   displayMode = "rating",
-  enabled = true,
   isOwner = false,
 }: TableRatingChangeSectionProps) {
   const { t } = useTranslation();
-  const { data, isLoading } = useRatingBreakdown({ tableSlug, date, userId, enabled });
 
   const [calculatorOpen, setCalculatorOpen] = useState(false);
   const [calculatorEntry, setCalculatorEntry] = useState<RankingContributionEntry | null>(null);

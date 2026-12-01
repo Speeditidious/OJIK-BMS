@@ -11,6 +11,7 @@ import asyncio
 from sqlalchemy import text
 
 from app.core.database import AsyncSessionLocal
+from app.services.ranking_content import record_fumen_tables
 
 SQL = """
 WITH pairs AS (
@@ -25,15 +26,19 @@ UPDATE fumens f
    AND f.sha256 IS NULL
    AND NOT EXISTS (
        SELECT 1 FROM fumens f2 WHERE f2.sha256 = p.fumen_sha256
-   );
+   )
+RETURNING f.fumen_id;
 """
 
 
 async def main() -> None:
     async with AsyncSessionLocal() as db:
         result = await db.execute(text(SQL))
+        updated = result.scalars().all()
+        # Canonical identity changed: the commit advances those tables' content revisions.
+        await record_fumen_tables(db, updated)
         await db.commit()
-        print(f"backfill_fumens_sha256: {result.rowcount} rows updated")
+        print(f"backfill_fumens_sha256: {len(updated)} rows updated")
 
 
 if __name__ == "__main__":

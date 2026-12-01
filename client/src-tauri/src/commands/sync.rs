@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::commands::auth::{self as auth_cmd, AuthStatus};
 use crate::domain::auth as auth_domain;
 use crate::domain::sync_api::{ApiClient, PlayerStats, ScoreItem};
+use crate::domain::upload_cache::{self, ScopeState, SyncCapabilities, UploadCache};
 use crate::domain::{beatoraja, bmz, config, fumen_detail, lr2};
 use crate::logging::{EnvironmentSnapshot, PathChecks};
 
@@ -287,15 +288,55 @@ impl SyncText {
         }
     }
 
+    fn forced_full_upload_notice(&self, source: &str) -> String {
+        let source = match source {
+            "lr2" => "LR2",
+            "beatoraja" => "Beatoraja",
+            "bmz" => "BMZ",
+            other => other,
+        };
+        match self.language {
+            SyncLanguage::Ko => format!(
+                "[INFO] {source}: 서버 요청으로 이번에는 모든 플레이 기록을 다시 업로드합니다."
+            ),
+            SyncLanguage::En => format!(
+                "[INFO] {source}: Re-uploading all play records this time at the server's request."
+            ),
+            SyncLanguage::Ja => format!(
+                "[INFO] {source}: サーバーの要求により、今回はすべてのプレイ記録を再アップロードします。"
+            ),
+        }
+    }
+
+    fn local_unchanged_notice(&self, count: i64) -> String {
+        let count_text = format_count_i64(count);
+        match self.language {
+            SyncLanguage::Ko => format!(
+                "[INFO] 이미 업로드했고 변경이 없는 기록 {count_text}건은 업로드를 건너뜁니다."
+            ),
+            SyncLanguage::En => format!(
+                "[INFO] Skipping upload of {count_text} unchanged, previously uploaded {}.",
+                self.record_word(count)
+            ),
+            SyncLanguage::Ja => format!(
+                "[INFO] アップロード済みで変更のない記録{count_text}件は、アップロードをスキップします。"
+            ),
+        }
+    }
+
     fn unchanged_message(&self) -> String {
         match self.language {
             SyncLanguage::Ko => {
-                "서버의 improvement check에서 변경 없음으로 처리된 기록".to_string()
+                "서버 갱신 확인에서 변경이 없거나, 이미 업로드되어 변경이 없는 기록".to_string()
             }
             SyncLanguage::En => {
-                "Records treated as unchanged by the server improvement check".to_string()
+                "Records unchanged in the server improvement check or since a previous upload"
+                    .to_string()
             }
-            SyncLanguage::Ja => "サーバーの改善チェックで変更なしとして処理された記録".to_string(),
+            SyncLanguage::Ja => {
+                "サーバーの改善チェックで変更なし、またはアップロード済みで変更のない記録"
+                    .to_string()
+            }
         }
     }
 
@@ -849,7 +890,14 @@ pub fn start_sync(
             .state::<SyncRegistry>()
             .remove(&run_id_for_task);
         if let Err(error) = result {
-            if cancel_flag.load(Ordering::SeqCst) {
+            // A logout/login to another account aborted the run before any
+            // request as that account; nothing was cached for either account.
+            // Presented like a cancellation (the user's own action).
+            let account_changed = auth_domain::is_account_changed(&error);
+            if account_changed {
+                log::warn!("sync {run_id_for_task} aborted: {error:#}");
+            }
+            if cancel_flag.load(Ordering::SeqCst) || account_changed {
                 let _ = app_for_task.emit(
                     "sync:cancelled",
                     SyncCancelledEvent {
@@ -893,6 +941,389 @@ pub fn start_sync(
 #[tauri::command]
 pub fn cancel_sync(registry: State<'_, SyncRegistry>, sync_run_id: String) -> Result<(), String> {
     registry.cancel(&sync_run_id);
+    Ok(())
+}
+
+/// Outcome of the optional capability negotiation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CapabilityLookup {
+    /// The server answered; its version and switch are authoritative.
+    Known(SyncCapabilities),
+    /// The server has no capability endpoint (HTTP 404): an old server, so
+    /// uploads stay exactly as before (BMZ keeps its own scoped checkpoint).
+    Legacy,
+    /// Failure or deadline: the replay version is unknown, so every selected
+    /// upload cache, including the BMZ checkpoint, is bypassed (play data only).
+    Unknown,
+}
+
+/// Budget of each optional negotiation call before parsing starts (two calls,
+/// sequential to avoid concurrent token refreshes: at most 10 s in total). A
+/// stalled new endpoint must not add the generic multi-minute request timeout.
+const NEGOTIATION_CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The server calls the sync orchestration needs; a seam for tests.
+#[allow(async_fn_in_trait)]
+trait SyncTransport {
+    /// `Ok(None)` when the endpoint does not exist (old server).
+    async fn capabilities(&self) -> anyhow::Result<Option<SyncCapabilities>>;
+    async fn current_user_id(&self) -> anyhow::Result<String>;
+    async fn sync_scores(
+        &self,
+        scores: &[ScoreItem],
+        player_stats: &[PlayerStats],
+        is_final_batch: bool,
+        has_previous_score_changes: bool,
+        fingerprint_ack: bool,
+    ) -> anyhow::Result<crate::domain::sync_api::SyncResponse>;
+}
+
+impl SyncTransport for ApiClient {
+    async fn capabilities(&self) -> anyhow::Result<Option<SyncCapabilities>> {
+        self.fetch_sync_capabilities().await
+    }
+
+    async fn current_user_id(&self) -> anyhow::Result<String> {
+        self.fetch_current_user_id().await
+    }
+
+    async fn sync_scores(
+        &self,
+        scores: &[ScoreItem],
+        player_stats: &[PlayerStats],
+        is_final_batch: bool,
+        has_previous_score_changes: bool,
+        fingerprint_ack: bool,
+    ) -> anyhow::Result<crate::domain::sync_api::SyncResponse> {
+        ApiClient::sync_scores(
+            self,
+            scores,
+            player_stats,
+            is_final_batch,
+            has_previous_score_changes,
+            fingerprint_ack,
+        )
+        .await
+    }
+}
+
+/// Look up capabilities and the account, each bounded by `per_call`.
+async fn negotiate<T: SyncTransport>(
+    transport: &T,
+    per_call: std::time::Duration,
+) -> (CapabilityLookup, Option<String>) {
+    let lookup = match tokio::time::timeout(per_call, transport.capabilities()).await {
+        Ok(Ok(Some(capability))) => CapabilityLookup::Known(capability),
+        Ok(Ok(None)) => CapabilityLookup::Legacy,
+        Ok(Err(_)) | Err(_) => CapabilityLookup::Unknown,
+    };
+    let user = tokio::time::timeout(per_call, transport.current_user_id())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    (lookup, user)
+}
+
+/// Whether the BMZ branch sends its whole history instead of the increment.
+fn bmz_upload_everything(
+    full_sync: bool,
+    bmz_ignore_cache: bool,
+    profile_changed: bool,
+    has_checkpoint: bool,
+    checkpoint_in_scope: bool,
+) -> bool {
+    upload_cache::upload_all(full_sync, bmz_ignore_cache)
+        || profile_changed
+        || !has_checkpoint
+        || !checkpoint_in_scope
+}
+
+/// Per-run upload fingerprint state. Chart filtering is active only when the
+/// server enables protocol 1, the account is known and the local store is
+/// usable. The store also tracks the BMZ replay version whenever the server
+/// version is known, independent of the chart filtering switch.
+struct FingerprintSession {
+    lookup: CapabilityLookup,
+    server_user_id: Option<String>,
+    cache: Option<(UploadCache, upload_cache::StoreGuard)>,
+}
+
+impl FingerprintSession {
+    fn open(
+        store_dir: Option<std::path::PathBuf>,
+        lookup: CapabilityLookup,
+        server_user_id: Option<String>,
+    ) -> Self {
+        Self::open_with(
+            store_dir,
+            lookup,
+            server_user_id,
+            upload_cache::StoreGuard::try_acquire,
+        )
+    }
+
+    fn open_with(
+        store_dir: Option<std::path::PathBuf>,
+        lookup: CapabilityLookup,
+        server_user_id: Option<String>,
+        acquire: impl FnOnce() -> Option<upload_cache::StoreGuard>,
+    ) -> Self {
+        let known = matches!(lookup, CapabilityLookup::Known(_));
+        let cache = (known && server_user_id.is_some())
+            .then(acquire)
+            .flatten()
+            .and_then(|guard| {
+                let cache = UploadCache::open(&upload_cache::store_path(&store_dir?)).ok()?;
+                Some((cache, guard))
+            });
+        Self {
+            lookup,
+            server_user_id,
+            cache,
+        }
+    }
+
+    fn capability(&self) -> Option<&SyncCapabilities> {
+        match &self.lookup {
+            CapabilityLookup::Known(capability) => Some(capability),
+            _ => None,
+        }
+    }
+
+    /// Chart fingerprint filtering and acknowledgments.
+    fn active(&self) -> bool {
+        self.cache.is_some()
+            && self
+                .capability()
+                .is_some_and(SyncCapabilities::filtering_supported)
+    }
+
+    fn version(&self) -> Option<&str> {
+        self.capability()
+            .map(|capability| capability.sync_cache_version.as_str())
+    }
+
+    fn scope(
+        &self,
+        api_url: &str,
+        source: &str,
+        path: &str,
+        profile: Option<&str>,
+    ) -> Option<String> {
+        let user = self.server_user_id.as_deref()?;
+        Some(upload_cache::scope_key(
+            api_url, user, source, path, profile,
+        ))
+    }
+
+    fn ignore_cache(&self, scope: &str) -> bool {
+        match (&self.cache, self.version()) {
+            (Some((cache, _)), Some(version)) => upload_cache::ignore_upload_cache(
+                cache.stored_version(scope).ok().flatten().as_deref(),
+                version,
+            ),
+            _ => false,
+        }
+    }
+
+    /// Fail-safe direction: an unknown version or an unreadable stored version
+    /// sends the whole BMZ history; only an old server keeps legacy behaviour.
+    fn bmz_ignore_cache(&self, scope: &str) -> bool {
+        match (&self.lookup, &self.cache, self.version()) {
+            (CapabilityLookup::Legacy, _, _) => false,
+            (CapabilityLookup::Known(_), Some((cache, _)), Some(version)) => {
+                upload_cache::ignore_upload_cache(
+                    cache.stored_bmz_version(scope).ok().flatten().as_deref(),
+                    version,
+                )
+            }
+            _ => true,
+        }
+    }
+
+    fn acknowledged(
+        &self,
+        scopes: &HashMap<String, ScopeState>,
+    ) -> HashMap<String, HashSet<upload_cache::ItemHash>> {
+        let Some((cache, _)) = self.cache.as_ref().filter(|_| self.active()) else {
+            return HashMap::new();
+        };
+        scopes
+            .values()
+            .filter(|scope| !scope.upload_all)
+            .filter_map(|scope| {
+                cache
+                    .acknowledged(&scope.scope)
+                    .ok()
+                    .map(|hashes| (scope.scope.clone(), hashes))
+            })
+            .collect()
+    }
+
+    fn record(&mut self, keys: &[(String, upload_cache::ItemHash)]) {
+        if !self.active() {
+            return;
+        }
+        if let Some((cache, _)) = self.cache.as_mut() {
+            if !keys.is_empty() {
+                let _ = cache.record_acknowledged(keys);
+            }
+        }
+    }
+
+    /// Touch every scanned fingerprint; on a fully successful run prune only the
+    /// completely scanned selected scopes and acknowledge forced/full versions.
+    fn finish(
+        &mut self,
+        scanned: &HashMap<String, Vec<upload_cache::ItemHash>>,
+        scopes: &HashMap<String, ScopeState>,
+        bmz: Option<(&str, bool)>,
+        succeeded: bool,
+    ) {
+        let version = self.version().map(str::to_string);
+        let filtering = self.active();
+        let Some((cache, _)) = self.cache.as_mut() else {
+            return;
+        };
+        if filtering {
+            let _ = cache.touch_seen(scanned);
+        }
+        if !succeeded {
+            return;
+        }
+        if filtering {
+            for scope in scopes.values() {
+                let _ = cache.prune(&scope.scope);
+                if let (true, Some(version)) = (scope.upload_all, version.as_deref()) {
+                    let _ = cache.set_version(&scope.scope, version);
+                }
+            }
+        }
+        if let (Some((scope, true)), Some(version)) = (bmz, version.as_deref()) {
+            let _ = cache.set_bmz_version(scope, version);
+        }
+    }
+}
+
+/// Totals of one upload phase.
+#[derive(Debug, Default)]
+struct UploadTotals {
+    inserted: i64,
+    synced: i64,
+    skipped: i64,
+    metadata_updated: i64,
+    server_errors: Vec<String>,
+    per_client: HashMap<String, ClientResult>,
+}
+
+/// Upload already filtered items in per-client batches; the last request is
+/// final. With nothing to send, one final request still finalizes earlier
+/// server-side batches and carries the player stats.
+#[allow(clippy::too_many_arguments)]
+async fn upload_play_data<T: SyncTransport>(
+    transport: &T,
+    scores: &mut [ScoreItem],
+    player_stats: &[PlayerStats],
+    fingerprint: &mut FingerprintSession,
+    scopes: &HashMap<String, ScopeState>,
+    parsed_clients: &HashSet<String>,
+    cancel_flag: &AtomicBool,
+    mut on_batch: impl FnMut(usize, usize, &crate::domain::sync_api::SyncResponse),
+) -> anyhow::Result<UploadTotals> {
+    let fingerprint_ack = fingerprint.active();
+    // Every parsed client keeps its (possibly zero) result row, even when all
+    // of its charts were suppressed locally and it has no player stats.
+    let mut totals = UploadTotals {
+        per_client: player_stats
+            .iter()
+            .map(|stats| sync_client_type(&stats.client_type).to_string())
+            .chain(parsed_clients.iter().cloned())
+            .map(|client| (client, ClientResult::default()))
+            .collect(),
+        ..UploadTotals::default()
+    };
+    let mut has_score_changes = false;
+    let batches = score_upload_batches(scores);
+    let chunks = batches.len().max(1);
+
+    if batches.is_empty() {
+        let response = transport
+            .sync_scores(&[], player_stats, true, has_score_changes, fingerprint_ack)
+            .await?;
+        totals.inserted += response.inserted_scores;
+        totals.synced += response.synced_scores;
+        totals.skipped += response.skipped_scores;
+        totals.metadata_updated += response.metadata_updated;
+        totals.server_errors.extend(response.errors);
+        return Ok(totals);
+    }
+    for (idx, batch) in batches.into_iter().enumerate() {
+        check_cancel(cancel_flag)?;
+        let stats_batch = if idx == 0 {
+            player_stats.to_vec()
+        } else if batch
+            .iter()
+            .any(|score| score.client_type.starts_with("bmz_"))
+        {
+            player_stats
+                .iter()
+                .filter(|stats| stats.client_type == "bmz")
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let response = transport
+            .sync_scores(
+                batch,
+                &stats_batch,
+                idx + 1 == chunks,
+                has_score_changes,
+                fingerprint_ack,
+            )
+            .await?;
+        // Successful batches persist immediately; a later abort keeps them.
+        fingerprint.record(&upload_cache::acknowledged_keys(batch, &response, scopes));
+        totals
+            .per_client
+            .entry(sync_client_type(&batch[0].client_type).to_string())
+            .or_default()
+            .record_response(&response);
+        totals.inserted += response.inserted_scores;
+        totals.synced += response.synced_scores;
+        totals.skipped += response.skipped_scores;
+        totals.metadata_updated += response.metadata_updated;
+        has_score_changes = score_changes_after_batch(has_score_changes, &response);
+        on_batch(idx, chunks, &response);
+        totals.server_errors.extend(response.errors);
+    }
+    Ok(totals)
+}
+
+/// The final request a run without any parsed data still sends, so earlier
+/// committed batches of an interrupted run are finalized on the server.
+async fn finalize_without_data<T: SyncTransport>(
+    transport: &T,
+) -> anyhow::Result<crate::domain::sync_api::SyncResponse> {
+    transport.sync_scores(&[], &[], true, false, false).await
+}
+
+/// No parsed data: send the empty final request, then (only if it and the
+/// whole run succeeded) finish the selected scopes. They were scanned
+/// completely and are empty, so their fingerprints are pruned and forced
+/// versions acknowledged; any failure keeps every stored state.
+async fn finalize_empty_run<T: SyncTransport>(
+    transport: &T,
+    fingerprint: &mut FingerprintSession,
+    scopes: &HashMap<String, ScopeState>,
+    bmz: Option<(&str, bool)>,
+    run_ok: bool,
+) -> anyhow::Result<()> {
+    let response = finalize_without_data(transport).await?;
+    if let Some(error) = response.errors.first() {
+        return Err(anyhow::anyhow!("{error}"));
+    }
+    fingerprint.finish(&HashMap::new(), scopes, bmz, run_ok);
     Ok(())
 }
 
@@ -949,13 +1380,49 @@ async fn run_sync(
         .beatoraja_db_dir
         .as_deref()
         .is_some_and(|path| Path::new(path).join("scorelog.db").exists());
-    let bea_songdata_ok = request.full_sync
+    let bea_songdata_ok = upload_cache::metadata_sync_requested(request.full_sync)
         && cfg
             .beatoraja_songdata_db_path
             .as_deref()
             .is_some_and(|path| Path::new(path).exists());
     let lr2_ok = include_lr2 && lr2_path_ok;
     let bea_ok = include_bea && bea_score_db_ok;
+
+    // Bounded optional negotiation. Failure/timeout = unknown version: upload
+    // caches (incl. the BMZ checkpoint) are bypassed, never metadata sync.
+    let (lookup, server_user_id) = negotiate(&api, NEGOTIATION_CALL_DEADLINE).await;
+    let mut fingerprint =
+        FingerprintSession::open(app.path().app_data_dir().ok(), lookup, server_user_id);
+    let mut scopes: HashMap<String, ScopeState> = HashMap::new();
+    if fingerprint.active() {
+        for (source, enabled, path) in [
+            ("lr2", lr2_ok, cfg.lr2_db_path.as_deref()),
+            ("beatoraja", bea_ok, cfg.beatoraja_db_dir.as_deref()),
+        ] {
+            let Some(path) = path.filter(|_| enabled) else {
+                continue;
+            };
+            if let Some(scope) = fingerprint.scope(&cfg.api_url, source, path, None) {
+                let ignore = fingerprint.ignore_cache(&scope);
+                if ignore && !request.full_sync {
+                    log(
+                        &app,
+                        &sync_run_id,
+                        "info",
+                        &text.forced_full_upload_notice(source),
+                    );
+                }
+                scopes.insert(
+                    source.to_string(),
+                    ScopeState {
+                        scope,
+                        upload_all: upload_cache::upload_all(request.full_sync, ignore),
+                    },
+                );
+            }
+        }
+    }
+    let mut bmz_scope: Option<(String, bool)> = None;
 
     log_recognition_summary(
         &app,
@@ -1002,7 +1469,7 @@ async fn run_sync(
 
     check_cancel(&cancel_flag)?;
 
-    if request.full_sync {
+    if upload_cache::metadata_sync_requested(request.full_sync) {
         errors.extend(
             run_full_detail_sync(
                 &app,
@@ -1178,33 +1645,56 @@ async fn run_sync(
                 .bmz_player_uuid
                 .as_deref()
                 .is_some_and(|old| old != parsed.player_uuid);
-            let scores =
-                if request.full_sync || profile_changed || cfg.bmz_last_history_id.is_none() {
-                    parsed
-                        .scores
-                        .iter()
-                        .chain(&parsed.courses)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                } else {
-                    let synced_at = cfg
-                        .bmz_last_synced_at
-                        .as_deref()
-                        .and_then(|v| {
-                            time::OffsetDateTime::parse(
-                                v,
-                                &time::format_description::well_known::Rfc3339,
-                            )
-                            .ok()
-                        })
-                        .map(|v| v.unix_timestamp())
-                        .unwrap_or(0);
-                    parsed.incremental(
-                        cfg.bmz_last_history_id.unwrap_or(0),
-                        cfg.bmz_last_course_id.unwrap_or(0),
-                        synced_at,
-                    )
-                };
+            // A checkpoint earned under another account/server/source/profile
+            // (or an unverifiable one) cannot suppress any upload.
+            let scope = fingerprint.scope(&cfg.api_url, "bmz", path, Some(&parsed.player_uuid));
+            let checkpoint_in_scope = scope.is_some() && cfg.bmz_checkpoint_scope == scope;
+            // Without a verifiable account scope the checkpoint is unusable anyway.
+            let bmz_ignore = scope
+                .as_deref()
+                .is_none_or(|scope| fingerprint.bmz_ignore_cache(scope));
+            if bmz_ignore && !request.full_sync {
+                log(
+                    &app,
+                    &sync_run_id,
+                    "info",
+                    &text.forced_full_upload_notice("bmz"),
+                );
+            }
+            let bmz_upload_all = upload_cache::upload_all(request.full_sync, bmz_ignore);
+            bmz_scope = scope.map(|scope| (scope, bmz_upload_all));
+            let scores = if bmz_upload_everything(
+                request.full_sync,
+                bmz_ignore,
+                profile_changed,
+                cfg.bmz_last_history_id.is_some(),
+                checkpoint_in_scope,
+            ) {
+                parsed
+                    .scores
+                    .iter()
+                    .chain(&parsed.courses)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                let synced_at = cfg
+                    .bmz_last_synced_at
+                    .as_deref()
+                    .and_then(|v| {
+                        time::OffsetDateTime::parse(
+                            v,
+                            &time::format_description::well_known::Rfc3339,
+                        )
+                        .ok()
+                    })
+                    .map(|v| v.unix_timestamp())
+                    .unwrap_or(0);
+                parsed.incremental(
+                    cfg.bmz_last_history_id.unwrap_or(0),
+                    cfg.bmz_last_course_id.unwrap_or(0),
+                    synced_at,
+                )
+            };
             let stats = bmz::parse_player_stats(path, bmz_library)?;
             bmz_checkpoint = Some((
                 parsed.player_uuid,
@@ -1293,6 +1783,37 @@ async fn run_sync(
 
     if all_scores.is_empty() && all_player_stats.is_empty() {
         log(&app, &sync_run_id, "warn", &text.no_data());
+        // Still finalize durable server work of an earlier interrupted upload;
+        // then settle the completely scanned, empty selected scopes.
+        let finalized = finalize_empty_run(
+            &api,
+            &mut fingerprint,
+            &scopes,
+            bmz_checkpoint
+                .as_ref()
+                .and(bmz_scope.as_ref())
+                .map(|(scope, upload_all)| (scope.as_str(), *upload_all)),
+            errors.is_empty(),
+        )
+        .await;
+        if let Err(error) = finalized {
+            if auth_domain::is_account_changed(&error) {
+                return Err(error);
+            }
+            let detail = format!("stage=finalizing | {error:#}");
+            log(
+                &app,
+                &sync_run_id,
+                "warn",
+                &text.server_response_error(&detail),
+            );
+            errors.push(SyncErrorEntry {
+                client: None,
+                message: text.server_response_error(&format!("{error:#}")),
+                detail: Some(detail),
+                level: "warn".to_string(),
+            });
+        }
         emit_finished(
             &app,
             SyncResult {
@@ -1313,6 +1834,21 @@ async fn run_sync(
         return Ok(());
     }
 
+    let parsed_clients = parsed_client_types(&all_scores);
+    let acknowledged = fingerprint.acknowledged(&scopes);
+    let plan = upload_cache::plan_upload(std::mem::take(&mut all_scores), &scopes, &acknowledged);
+    all_scores = plan.items;
+    let locally_unchanged = plan.locally_unchanged;
+    let scanned = plan.scanned;
+    if locally_unchanged > 0 {
+        log(
+            &app,
+            &sync_run_id,
+            "info",
+            &text.local_unchanged_notice(locally_unchanged),
+        );
+    }
+
     progress(
         &app,
         &sync_run_id,
@@ -1324,63 +1860,22 @@ async fn run_sync(
     );
     log(&app, &sync_run_id, "info", &text.server_syncing());
 
-    let mut inserted = 0;
-    let mut synced = 0;
-    let mut skipped = 0;
-    let mut metadata_updated = 0;
-    let mut server_errors = Vec::new();
-    let mut has_score_changes = false;
-    let mut per_client = all_player_stats
-        .iter()
-        .map(|stats| {
-            (
-                sync_client_type(&stats.client_type).to_string(),
-                ClientResult::default(),
-            )
-        })
-        .collect::<HashMap<_, _>>();
-    let batches = score_upload_batches(&mut all_scores);
-    let chunks = batches.len().max(1);
-
-    if batches.is_empty() {
-        let response = api
-            .sync_scores(&[], &all_player_stats, true, has_score_changes)
-            .await?;
-        inserted += response.inserted_scores;
-        synced += response.synced_scores;
-        skipped += response.skipped_scores;
-        metadata_updated += response.metadata_updated;
-        server_errors.extend(response.errors);
-    } else {
-        for (idx, batch) in batches.into_iter().enumerate() {
-            check_cancel(&cancel_flag)?;
-            let stats_batch = if idx == 0 {
-                all_player_stats.clone()
-            } else if batch
-                .iter()
-                .any(|score| score.client_type.starts_with("bmz_"))
-            {
-                all_player_stats
-                    .iter()
-                    .filter(|stats| stats.client_type == "bmz")
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let response = api
-                .sync_scores(batch, &stats_batch, idx + 1 == chunks, has_score_changes)
-                .await?;
-            let client_result = per_client
-                .entry(sync_client_type(&batch[0].client_type).to_string())
-                .or_default();
-            client_result.record_response(&response);
-            inserted += response.inserted_scores;
-            synced += response.synced_scores;
-            skipped += response.skipped_scores;
-            metadata_updated += response.metadata_updated;
-            has_score_changes = score_changes_after_batch(has_score_changes, &response);
-            server_errors.extend(response.errors);
+    let UploadTotals {
+        inserted,
+        synced,
+        skipped,
+        metadata_updated,
+        server_errors,
+        per_client,
+    } = upload_play_data(
+        &api,
+        &mut all_scores,
+        &all_player_stats,
+        &mut fingerprint,
+        &scopes,
+        &parsed_clients,
+        &cancel_flag,
+        |idx, chunks, response| {
             if cfg.debug_mode {
                 log_debug_updates(&app, &sync_run_id, &response.debug_updates, text);
             }
@@ -1393,19 +1888,32 @@ async fn run_sync(
                 Some(chunks),
                 text.progress_uploading(),
             );
-        }
-    }
+        },
+    )
+    .await?;
 
     check_cancel(&cancel_flag)?;
+    let run_succeeded = server_errors.is_empty() && errors.is_empty();
+    fingerprint.finish(
+        &scanned,
+        &scopes,
+        bmz_checkpoint
+            .as_ref()
+            .and(bmz_scope.as_ref())
+            .map(|(scope, upload_all)| (scope.as_str(), *upload_all)),
+        run_succeeded,
+    );
     if inserted > 0 || synced > 0 || !all_player_stats.is_empty() {
+        let checkpoint_scope = bmz_scope.as_ref().map(|(scope, _)| scope.clone());
         config::update(&app, |mut updated| {
             updated.last_synced_at = Some(now_rfc3339());
-            if server_errors.is_empty() && errors.is_empty() {
+            if run_succeeded {
                 if let Some((uuid, history_id, course_id)) = bmz_checkpoint {
                     updated.bmz_player_uuid = Some(uuid);
                     updated.bmz_last_history_id = Some(history_id);
                     updated.bmz_last_course_id = Some(course_id);
                     updated.bmz_last_synced_at = Some(bmz_read_at);
+                    updated.bmz_checkpoint_scope = checkpoint_scope;
                 }
             }
             updated
@@ -1455,11 +1963,12 @@ async fn run_sync(
             inserted,
             improved,
             metadata_updated,
-            unchanged: skipped,
-            skipped_reasons: (skipped > 0)
+            // Locally suppressed acknowledged items count once, alongside server skips.
+            unchanged: skipped + locally_unchanged,
+            skipped_reasons: (skipped + locally_unchanged > 0)
                 .then(|| SyncSkipReason {
                     code: "unchanged".to_string(),
-                    count: skipped,
+                    count: skipped + locally_unchanged,
                     message: Some(text.unchanged_message()),
                 })
                 .into_iter()
@@ -2236,6 +2745,691 @@ fn dedup_same_day_records(
 mod tests {
     use super::*;
 
+    // ── Orchestration: negotiation, fallback, finalization (fake server) ──────
+
+    use crate::domain::sync_api::SyncResponse;
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Copy)]
+    enum CapabilityBehavior {
+        Answer,
+        Missing,
+        Fail,
+        Hang,
+    }
+
+    #[derive(Debug, Clone)]
+    struct SentRequest {
+        scores: Vec<ScoreItem>,
+        stats: usize,
+        is_final: bool,
+        fingerprint_ack: bool,
+    }
+
+    struct FakeServer {
+        capability: CapabilityBehavior,
+        answer: SyncCapabilities,
+        user: Option<String>,
+        batch_error: Option<String>,
+        sent: Mutex<Vec<SentRequest>>,
+    }
+
+    impl FakeServer {
+        fn new(capability: CapabilityBehavior, enabled: bool, version: &str) -> Self {
+            Self {
+                capability,
+                answer: SyncCapabilities {
+                    sync_cache_version: version.to_string(),
+                    fingerprint_enabled: enabled,
+                    fingerprint_protocol: upload_cache::FINGERPRINT_PROTOCOL,
+                    final_batch_finalization: true,
+                },
+                user: Some("user-1".to_string()),
+                batch_error: None,
+                sent: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn sent(&self) -> Vec<SentRequest> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    impl SyncTransport for FakeServer {
+        async fn capabilities(&self) -> anyhow::Result<Option<SyncCapabilities>> {
+            match self.capability {
+                CapabilityBehavior::Answer => Ok(Some(self.answer.clone())),
+                CapabilityBehavior::Missing => Ok(None),
+                CapabilityBehavior::Fail => Err(anyhow::anyhow!("HTTP 503")),
+                CapabilityBehavior::Hang => std::future::pending().await,
+            }
+        }
+
+        async fn current_user_id(&self) -> anyhow::Result<String> {
+            self.user.clone().ok_or_else(|| anyhow::anyhow!("no user"))
+        }
+
+        async fn sync_scores(
+            &self,
+            scores: &[ScoreItem],
+            player_stats: &[PlayerStats],
+            is_final_batch: bool,
+            _has_previous_score_changes: bool,
+            fingerprint_ack: bool,
+        ) -> anyhow::Result<SyncResponse> {
+            self.sent.lock().unwrap().push(SentRequest {
+                scores: scores.to_vec(),
+                stats: player_stats.len(),
+                is_final: is_final_batch,
+                fingerprint_ack,
+            });
+            // Acknowledge every chart item the request asked about.
+            let indices = fingerprint_ack.then(|| (0..scores.len()).collect());
+            let errors: Vec<String> = self.batch_error.iter().cloned().collect();
+            Ok(SyncResponse {
+                synced_scores: scores.len() as i64,
+                inserted_scores: scores.len() as i64,
+                skipped_scores: 0,
+                metadata_updated: 0,
+                has_event_metadata_changes: false,
+                errors,
+                debug_updates: Vec::new(),
+                cacheable_indices: indices,
+            })
+        }
+    }
+
+    fn chart_item(client: &str, md5: &str) -> ScoreItem {
+        ScoreItem {
+            scorehash: None,
+            fumen_sha256: None,
+            fumen_md5: Some(md5.to_string()),
+            fumen_hash_others: None,
+            client_type: client.to_string(),
+            clear_type: Some(5),
+            notes: Some(100),
+            exscore: Some(150),
+            max_combo: None,
+            min_bp: Some(3),
+            judgments: None,
+            options: None,
+            play_count: Some(1),
+            clear_count: None,
+            recorded_at: None,
+            song_hashes: Vec::new(),
+        }
+    }
+
+    fn stats(client: &str) -> PlayerStats {
+        PlayerStats {
+            client_type: client.to_string(),
+            playcount: Some(10),
+            clearcount: Some(5),
+            playtime: Some(100),
+            judgments: None,
+        }
+    }
+
+    fn temp_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ojik-orch-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn session(dir: &std::path::Path, lookup: CapabilityLookup) -> FingerprintSession {
+        FingerprintSession::open_with(
+            Some(dir.to_path_buf()),
+            lookup,
+            Some("user-1".to_string()),
+            || Some(upload_cache::StoreGuard::unowned_for_test()),
+        )
+    }
+
+    /// The LR2 scope of a quick sync, as `run_sync` builds it.
+    fn lr2_scopes(fingerprint: &FingerprintSession, api_url: &str) -> HashMap<String, ScopeState> {
+        let mut scopes = HashMap::new();
+        if fingerprint.active() {
+            let scope = fingerprint.scope(api_url, "lr2", "/lr2.db", None).unwrap();
+            let ignore = fingerprint.ignore_cache(&scope);
+            scopes.insert(
+                "lr2".to_string(),
+                ScopeState {
+                    scope,
+                    upload_all: upload_cache::upload_all(false, ignore),
+                },
+            );
+        }
+        scopes
+    }
+
+    /// One complete quick-sync upload phase as `run_sync` performs it.
+    fn quick_upload(
+        server: &FakeServer,
+        fingerprint: &mut FingerprintSession,
+        items: Vec<ScoreItem>,
+        player_stats: Vec<PlayerStats>,
+        bmz: Option<(&str, bool)>,
+    ) -> (UploadTotals, i64) {
+        let scopes = lr2_scopes(fingerprint, "https://s");
+        let parsed_clients = parsed_client_types(&items);
+        let acknowledged = fingerprint.acknowledged(&scopes);
+        let plan = upload_cache::plan_upload(items, &scopes, &acknowledged);
+        let mut scores = plan.items;
+        let cancel = AtomicBool::new(false);
+        let totals = tauri::async_runtime::block_on(upload_play_data(
+            server,
+            &mut scores,
+            &player_stats,
+            fingerprint,
+            &scopes,
+            &parsed_clients,
+            &cancel,
+            |_, _, _| {},
+        ))
+        .unwrap();
+        let succeeded = totals.server_errors.is_empty();
+        fingerprint.finish(&plan.scanned, &scopes, bmz, succeeded);
+        (totals, plan.locally_unchanged)
+    }
+
+    #[test]
+    fn stalled_capability_lookup_is_bounded_and_means_unknown() {
+        let server = FakeServer::new(CapabilityBehavior::Hang, true, "1.0");
+        let started = Instant::now();
+        let (lookup, user) =
+            tauri::async_runtime::block_on(negotiate(&server, Duration::from_millis(200)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(lookup, CapabilityLookup::Unknown);
+        // The account lookup has its own budget and still scopes checkpoints.
+        assert_eq!(user.as_deref(), Some("user-1"));
+        assert_eq!(NEGOTIATION_CALL_DEADLINE, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn negotiation_distinguishes_old_servers_from_failures() {
+        for (behavior, expected) in [
+            (CapabilityBehavior::Missing, CapabilityLookup::Legacy),
+            (CapabilityBehavior::Fail, CapabilityLookup::Unknown),
+        ] {
+            let server = FakeServer::new(behavior, true, "1.0");
+            let (lookup, _) =
+                tauri::async_runtime::block_on(negotiate(&server, Duration::from_secs(1)));
+            assert_eq!(lookup, expected);
+        }
+        let server = FakeServer::new(CapabilityBehavior::Answer, true, "3.1");
+        let (lookup, _) =
+            tauri::async_runtime::block_on(negotiate(&server, Duration::from_secs(1)));
+        assert_eq!(lookup, CapabilityLookup::Known(server.answer.clone()));
+    }
+
+    #[test]
+    fn unknown_version_bypasses_chart_cache_and_bmz_checkpoint_without_acknowledging() {
+        let dir = temp_dir();
+        let items = vec![chart_item("lr2", "a"), chart_item("lr2", "b")];
+        // A previous successful run acknowledged every chart and both versions.
+        let server = FakeServer::new(CapabilityBehavior::Answer, true, "1.0");
+        let mut known = session(&dir, CapabilityLookup::Known(server.answer.clone()));
+        let bmz_scope = known
+            .scope("https://s", "bmz", "/bmz.db", Some("p"))
+            .unwrap();
+        quick_upload(
+            &server,
+            &mut known,
+            items.clone(),
+            vec![stats("lr2")],
+            Some((&bmz_scope, true)),
+        );
+        drop(known);
+
+        let failing = FakeServer::new(CapabilityBehavior::Fail, true, "2.0");
+        let (lookup, user) =
+            tauri::async_runtime::block_on(negotiate(&failing, Duration::from_secs(1)));
+        let mut unknown = FingerprintSession::open_with(Some(dir.clone()), lookup, user, || {
+            Some(upload_cache::StoreGuard::unowned_for_test())
+        });
+        assert!(!unknown.active());
+        // The checkpoint is in scope and present, yet unusable with an unknown version.
+        assert!(unknown.bmz_ignore_cache(&bmz_scope));
+        assert!(bmz_upload_everything(false, true, false, true, true));
+        // Play data only: metadata sync still follows the explicit full flag.
+        assert!(!upload_cache::metadata_sync_requested(false));
+        let (totals, locally_unchanged) = quick_upload(
+            &failing,
+            &mut unknown,
+            items.clone(),
+            vec![stats("lr2")],
+            Some((&bmz_scope, true)),
+        );
+        let sent = failing.sent();
+        assert_eq!(locally_unchanged, 0);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].scores.len(), 2);
+        assert!(sent[0].is_final && !sent[0].fingerprint_ack);
+        assert_eq!(totals.inserted, 2);
+        drop(unknown);
+
+        // Nothing about the unknown version was recorded.
+        let store = UploadCache::open(&upload_cache::store_path(&dir)).unwrap();
+        assert_eq!(
+            store.stored_bmz_version(&bmz_scope).unwrap().as_deref(),
+            Some("1.0")
+        );
+    }
+
+    #[test]
+    fn old_server_keeps_the_scoped_bmz_checkpoint() {
+        let dir = temp_dir();
+        let legacy = session(&dir, CapabilityLookup::Legacy);
+        assert!(!legacy.active());
+        let scope = legacy
+            .scope("https://s", "bmz", "/bmz.db", Some("p"))
+            .unwrap();
+        assert!(!legacy.bmz_ignore_cache(&scope));
+        assert!(!bmz_upload_everything(false, false, false, true, true));
+        // ...but never a checkpoint from another account/server/source/profile.
+        assert!(bmz_upload_everything(false, false, false, true, false));
+    }
+
+    #[test]
+    fn disabled_chart_filtering_still_honours_the_bmz_replay_version() {
+        let dir = temp_dir();
+        let server = FakeServer::new(CapabilityBehavior::Answer, false, "2.0");
+        let mut disabled = session(&dir, CapabilityLookup::Known(server.answer.clone()));
+        let bmz_scope = disabled
+            .scope("https://s", "bmz", "/bmz.db", Some("p"))
+            .unwrap();
+        assert!(!disabled.active());
+        assert!(disabled.bmz_ignore_cache(&bmz_scope));
+        let items = vec![chart_item("lr2", "a")];
+        quick_upload(
+            &server,
+            &mut disabled,
+            items.clone(),
+            Vec::new(),
+            Some((&bmz_scope, true)),
+        );
+        assert!(!server.sent()[0].fingerprint_ack);
+        drop(disabled);
+        let again = session(&dir, CapabilityLookup::Known(server.answer.clone()));
+        assert!(!again.bmz_ignore_cache(&bmz_scope));
+        let store = UploadCache::open(&upload_cache::store_path(&dir)).unwrap();
+        let lr2_scope = again.scope("https://s", "lr2", "/lr2.db", None).unwrap();
+        // Chart scopes were never acknowledged while filtering was off.
+        assert_eq!(store.stored_version(&lr2_scope).unwrap(), None);
+    }
+
+    #[test]
+    fn unchanged_quick_sync_sends_one_final_request_with_stats_and_counts_local_skips() {
+        let dir = temp_dir();
+        let server = FakeServer::new(CapabilityBehavior::Answer, true, "1.0");
+        let lookup = CapabilityLookup::Known(server.answer.clone());
+        let items = vec![
+            chart_item("lr2", "a"),
+            chart_item("lr2", "b"),
+            chart_item("lr2", "c"),
+        ];
+        let mut first = session(&dir, lookup.clone());
+        let (totals, _) =
+            quick_upload(&server, &mut first, items.clone(), vec![stats("lr2")], None);
+        assert_eq!(totals.inserted, 3);
+        drop(first);
+
+        let quiet = FakeServer::new(CapabilityBehavior::Answer, true, "1.0");
+        let mut second = session(&dir, lookup);
+        let (totals, locally_unchanged) =
+            quick_upload(&quiet, &mut second, items, vec![stats("lr2")], None);
+        let sent = quiet.sent();
+        assert_eq!(locally_unchanged, 3);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].scores.is_empty() && sent[0].is_final && sent[0].stats == 1);
+        assert_eq!(totals.inserted, 0);
+        assert!(totals.per_client.contains_key("lr2"));
+    }
+
+    #[test]
+    fn failed_run_acknowledges_neither_versions_nor_items() {
+        let dir = temp_dir();
+        let mut server = FakeServer::new(CapabilityBehavior::Answer, true, "4.0");
+        server.batch_error = Some("Score sync error for x: boom".to_string());
+        let lookup = CapabilityLookup::Known(server.answer.clone());
+        let mut failing = session(&dir, lookup.clone());
+        let lr2_scope = failing.scope("https://s", "lr2", "/lr2.db", None).unwrap();
+        let bmz_scope = failing
+            .scope("https://s", "bmz", "/bmz.db", Some("p"))
+            .unwrap();
+        // Unknown stored versions: a forced upload of both scopes.
+        assert!(failing.ignore_cache(&lr2_scope) && failing.bmz_ignore_cache(&bmz_scope));
+        let items = vec![chart_item("lr2", "a")];
+        let (totals, _) = quick_upload(
+            &server,
+            &mut failing,
+            items.clone(),
+            vec![stats("lr2")],
+            Some((&bmz_scope, true)),
+        );
+        assert_eq!(totals.server_errors.len(), 1);
+        drop(failing);
+        let store = UploadCache::open(&upload_cache::store_path(&dir)).unwrap();
+        assert_eq!(store.stored_version(&lr2_scope).unwrap(), None);
+        assert_eq!(store.stored_bmz_version(&bmz_scope).unwrap(), None);
+        assert!(store.acknowledged(&lr2_scope).unwrap().is_empty());
+        drop(store);
+        // The next run therefore resends everything again.
+        let retry = FakeServer::new(CapabilityBehavior::Answer, true, "4.0");
+        let mut again = session(&dir, lookup);
+        assert!(again.bmz_ignore_cache(&bmz_scope));
+        quick_upload(&retry, &mut again, items, Vec::new(), None);
+        assert_eq!(retry.sent()[0].scores.len(), 1);
+    }
+
+    #[test]
+    fn run_without_parsed_data_still_sends_one_empty_final_request() {
+        let server = FakeServer::new(CapabilityBehavior::Answer, true, "1.0");
+        let response = tauri::async_runtime::block_on(finalize_without_data(&server)).unwrap();
+        assert!(response.errors.is_empty());
+        let sent = server.sent();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].scores.is_empty() && sent[0].stats == 0 && sent[0].is_final);
+        assert!(!sent[0].fingerprint_ack);
+    }
+
+    /// First run: three LR2 charts acknowledged under version `version`.
+    fn acknowledged_lr2_store(dir: &std::path::Path, version: &str) -> String {
+        let server = FakeServer::new(CapabilityBehavior::Answer, true, version);
+        let mut first = session(dir, CapabilityLookup::Known(server.answer.clone()));
+        let items = vec![
+            chart_item("lr2", "a"),
+            chart_item("lr2", "b"),
+            chart_item("lr2", "c"),
+        ];
+        quick_upload(&server, &mut first, items, Vec::new(), None);
+        let scope = first.scope("https://s", "lr2", "/lr2.db", None).unwrap();
+        assert_eq!(
+            first
+                .cache
+                .as_ref()
+                .unwrap()
+                .0
+                .acknowledged(&scope)
+                .unwrap()
+                .len(),
+            3
+        );
+        scope
+    }
+
+    fn empty_run(server: &FakeServer, dir: &std::path::Path, run_ok: bool) -> anyhow::Result<()> {
+        let mut fingerprint = session(dir, CapabilityLookup::Known(server.answer.clone()));
+        let scopes = lr2_scopes(&fingerprint, "https://s");
+        tauri::async_runtime::block_on(finalize_empty_run(
+            server,
+            &mut fingerprint,
+            &scopes,
+            None,
+            run_ok,
+        ))
+    }
+
+    #[test]
+    fn empty_scanned_scope_settles_after_a_successful_finalization() {
+        // Same version: the emptied source prunes its stale fingerprints.
+        let dir = temp_dir();
+        let scope = acknowledged_lr2_store(&dir, "1.0");
+        let server = FakeServer::new(CapabilityBehavior::Answer, true, "1.0");
+        empty_run(&server, &dir, true).unwrap();
+        let sent = server.sent();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].scores.is_empty() && sent[0].stats == 0 && sent[0].is_final);
+        let store = UploadCache::open(&upload_cache::store_path(&dir)).unwrap();
+        assert!(store.acknowledged(&scope).unwrap().is_empty());
+        assert_eq!(
+            store.stored_version(&scope).unwrap().as_deref(),
+            Some("1.0")
+        );
+        drop(store);
+
+        // New server version: the forced (empty) upload acknowledges it once.
+        let dir = temp_dir();
+        let scope = acknowledged_lr2_store(&dir, "1.0");
+        let server = FakeServer::new(CapabilityBehavior::Answer, true, "2.0");
+        empty_run(&server, &dir, true).unwrap();
+        let store = UploadCache::open(&upload_cache::store_path(&dir)).unwrap();
+        assert!(store.acknowledged(&scope).unwrap().is_empty());
+        assert_eq!(
+            store.stored_version(&scope).unwrap().as_deref(),
+            Some("2.0")
+        );
+    }
+
+    #[test]
+    fn empty_run_failures_keep_every_stored_state() {
+        let ack_server = FakeServer::new(CapabilityBehavior::Answer, true, "1.0");
+        let cases: [(&str, Option<String>, bool); 2] = [
+            // The empty final request reported a server error.
+            (
+                "server error",
+                Some("finalization failed".to_string()),
+                true,
+            ),
+            // An earlier stage of the run failed (e.g. detail sync); a parse
+            // failure aborts even before this branch.
+            ("run error", None, false),
+        ];
+        for (case, batch_error, run_ok) in cases {
+            let dir = temp_dir();
+            let scope = acknowledged_lr2_store(&dir, "1.0");
+            let mut server = FakeServer::new(CapabilityBehavior::Answer, true, "2.0");
+            server.batch_error = batch_error.clone();
+            let result = empty_run(&server, &dir, run_ok);
+            assert_eq!(result.is_err(), batch_error.is_some(), "{case}");
+            let store = UploadCache::open(&upload_cache::store_path(&dir)).unwrap();
+            assert_eq!(store.acknowledged(&scope).unwrap().len(), 3, "{case}");
+            assert_eq!(
+                store.stored_version(&scope).unwrap().as_deref(),
+                Some(ack_server.answer.sync_cache_version.as_str()),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn fully_suppressed_client_without_stats_keeps_a_zero_result_row() {
+        let dir = temp_dir();
+        let server = FakeServer::new(CapabilityBehavior::Answer, true, "1.0");
+        let lookup = CapabilityLookup::Known(server.answer.clone());
+        let items = vec![chart_item("lr2", "a"), chart_item("beatoraja", "b")];
+        let mut first = session(&dir, lookup.clone());
+        quick_upload(&server, &mut first, items.clone(), Vec::new(), None);
+        drop(first);
+
+        // Every LR2 chart is suppressed locally and LR2 has no player stats.
+        let quiet = FakeServer::new(CapabilityBehavior::Answer, true, "1.0");
+        let mut second = session(&dir, lookup);
+        let (totals, locally_unchanged) =
+            quick_upload(&quiet, &mut second, items, Vec::new(), None);
+        assert_eq!(locally_unchanged, 1);
+        let lr2 = totals.per_client.get("lr2").expect("lr2 row");
+        assert_eq!((lr2.inserted, lr2.improved), (0, 0));
+        let bea = totals.per_client.get("beatoraja").expect("beatoraja row");
+        assert_eq!(bea.inserted, 1);
+        assert_eq!(totals.inserted, 1);
+    }
+
+    // ── Account binding through the real transport (local HTTP server) ──────
+
+    use crate::domain::sync_api::test_credentials::TokenStore;
+    use crate::domain::sync_api::test_http::{Request, Server};
+
+    const ACCOUNT_A: &str = "0f3c2a5e-0000-4000-8000-00000000000a";
+    const ACCOUNT_B: &str = "0f3c2a5e-0000-4000-8000-00000000000b";
+
+    /// A protocol-1 server answering as the account of each request's token.
+    fn answer(request: &Request) -> (u16, String) {
+        let account = request.account().unwrap_or_default();
+        let body = match request.path.as_str() {
+            "/sync/capabilities" => serde_json::json!({
+                "sync_cache_version": "1.0",
+                "fingerprint_enabled": true,
+                "fingerprint_protocol": upload_cache::FINGERPRINT_PROTOCOL,
+                "final_batch_finalization": true,
+            }),
+            "/users/me" => serde_json::json!({ "id": account }),
+            _ => {
+                let payload: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+                let count = payload["scores"].as_array().map_or(0, Vec::len);
+                serde_json::json!({
+                    "synced_scores": count,
+                    "inserted_scores": count,
+                    "cacheable_indices": (0..count).collect::<Vec<_>>(),
+                })
+            }
+        };
+        (200, body.to_string())
+    }
+
+    fn bound_session(api: &ApiClient, dir: &std::path::Path) -> FingerprintSession {
+        let (lookup, user) = tauri::async_runtime::block_on(negotiate(api, Duration::from_secs(5)));
+        FingerprintSession::open_with(Some(dir.to_path_buf()), lookup, user, || {
+            Some(upload_cache::StoreGuard::unowned_for_test())
+        })
+    }
+
+    #[test]
+    fn account_switch_during_upload_aborts_without_cross_account_acknowledgments() {
+        let dir = temp_dir();
+        let store = TokenStore::logged_in(ACCOUNT_A, "a1");
+        let during = store.clone();
+        let server = Server::start(move |request| {
+            if request.path == "/sync/" {
+                // The user logs out and in as B while A's first batch is in flight.
+                during.login(ACCOUNT_B, "b1");
+            }
+            answer(request)
+        });
+        let api = ApiClient::for_test(&server.url, store);
+        let mut fingerprint = bound_session(&api, &dir);
+        assert!(fingerprint.active());
+        let scopes = lr2_scopes(&fingerprint, &server.url);
+        let a_scope = scopes["lr2"].scope.clone();
+        let items: Vec<_> = (0..SCORE_BATCH_SIZE + 1)
+            .map(|index| chart_item("lr2", &format!("{index:032x}")))
+            .collect();
+        let plan = upload_cache::plan_upload(items, &scopes, &HashMap::new());
+        let mut scores = plan.items;
+        let error = tauri::async_runtime::block_on(upload_play_data(
+            &api,
+            &mut scores,
+            &[],
+            &mut fingerprint,
+            &scopes,
+            &HashSet::new(),
+            &AtomicBool::new(false),
+            |_, _, _| {},
+        ))
+        .unwrap_err();
+        assert!(auth_domain::is_account_changed(&error), "{error:#}");
+        drop(fingerprint);
+
+        // Every request ran as A; the second batch was never sent as B.
+        let requests = server.requests();
+        let calls: Vec<_> = requests
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.path))
+            .collect();
+        assert_eq!(
+            calls,
+            ["GET /sync/capabilities", "GET /users/me", "POST /sync/"]
+        );
+        assert!(requests
+            .iter()
+            .all(|r| r.account().as_deref() == Some(ACCOUNT_A)));
+        // Only A's acknowledged first batch is cached, under A; nothing under
+        // B and no completed version for either account.
+        let cache = UploadCache::open(&upload_cache::store_path(&dir)).unwrap();
+        assert_eq!(
+            cache.acknowledged(&a_scope).unwrap().len(),
+            SCORE_BATCH_SIZE
+        );
+        assert_eq!(cache.stored_version(&a_scope).unwrap(), None);
+        let b_scope = upload_cache::scope_key(&server.url, ACCOUNT_B, "lr2", "/lr2.db", None);
+        assert!(cache.acknowledged(&b_scope).unwrap().is_empty());
+        assert_eq!(cache.stored_version(&b_scope).unwrap(), None);
+    }
+
+    #[test]
+    fn account_switch_during_negotiation_disables_the_fingerprint_session() {
+        let dir = temp_dir();
+        let store = TokenStore::logged_in(ACCOUNT_A, "a1");
+        let during = store.clone();
+        let server = Server::start(move |request| {
+            if request.path == "/sync/capabilities" {
+                // A's replay version must never be combined with B's identity.
+                during.login(ACCOUNT_B, "b1");
+            }
+            answer(request)
+        });
+        let api = ApiClient::for_test(&server.url, store);
+        let (lookup, user) =
+            tauri::async_runtime::block_on(negotiate(&api, Duration::from_secs(5)));
+        assert!(matches!(lookup, CapabilityLookup::Known(_)));
+        assert_eq!(user, None);
+        let fingerprint = FingerprintSession::open_with(Some(dir), lookup, user, || {
+            Some(upload_cache::StoreGuard::unowned_for_test())
+        });
+        assert!(!fingerprint.active());
+        // The run cannot continue as B either: its first upload aborts.
+        let error = tauri::async_runtime::block_on(finalize_without_data(&api)).unwrap_err();
+        assert!(auth_domain::is_account_changed(&error), "{error:#}");
+        assert!(server
+            .requests()
+            .iter()
+            .all(|r| r.account().as_deref() == Some(ACCOUNT_A)));
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn same_account_token_refresh_keeps_acknowledging_under_that_account() {
+        let dir = temp_dir();
+        let store = TokenStore::logged_in(ACCOUNT_A, "a1");
+        store.on_refresh(ACCOUNT_A, "a2");
+        let expired = crate::domain::sync_api::test_credentials::jwt(ACCOUNT_A, "a1");
+        let server = Server::start(move |request| {
+            // A's first token expires once the upload starts.
+            if request.path == "/sync/" && request.bearer.as_deref() == Some(expired.as_str()) {
+                return (401, "{}".to_string());
+            }
+            answer(request)
+        });
+        let api = ApiClient::for_test(&server.url, store.clone());
+        let mut fingerprint = bound_session(&api, &dir);
+        let scopes = lr2_scopes(&fingerprint, &server.url);
+        let items = vec![chart_item("lr2", "a"), chart_item("lr2", "b")];
+        let plan = upload_cache::plan_upload(items, &scopes, &HashMap::new());
+        let mut scores = plan.items;
+        let totals = tauri::async_runtime::block_on(upload_play_data(
+            &api,
+            &mut scores,
+            &[],
+            &mut fingerprint,
+            &scopes,
+            &HashSet::new(),
+            &AtomicBool::new(false),
+            |_, _, _| {},
+        ))
+        .unwrap();
+        assert_eq!(totals.inserted, 2);
+        assert_eq!(store.refresh_calls(), 1);
+        fingerprint.finish(&plan.scanned, &scopes, None, true);
+        let a_scope = scopes["lr2"].scope.clone();
+        drop(fingerprint);
+        let cache = UploadCache::open(&upload_cache::store_path(&dir)).unwrap();
+        assert_eq!(cache.acknowledged(&a_scope).unwrap().len(), 2);
+        assert!(server
+            .requests()
+            .iter()
+            .all(|r| r.account().as_deref() == Some(ACCOUNT_A)));
+    }
+
     #[test]
     fn event_metadata_changes_carry_across_empty_batches_without_legacy_metadata() {
         let event_repair = serde_json::from_value::<crate::domain::sync_api::SyncResponse>(
@@ -2714,6 +3908,14 @@ mod tests {
             "[DEBUG] 残り3件の統合グループ詳細は詳細ログファイルに記録しました。"
         );
     }
+}
+
+/// Result-row client types of the parsed (pre-filter) score items.
+fn parsed_client_types(scores: &[ScoreItem]) -> HashSet<String> {
+    scores
+        .iter()
+        .map(|score| sync_client_type(&score.client_type).to_string())
+        .collect()
 }
 
 fn sync_client_type(client: &str) -> &str {

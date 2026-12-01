@@ -39,6 +39,7 @@ from app.services.level_display_preferences import (
     resolve_non_regular_hidden_levels,
     resolve_visible_table_ids,
 )
+from app.services.ranking_content import record_fumen_tables, record_hash_tables
 from app.services.score_row_detail import _BMZ_ARRANGEMENT_LABELS
 from app.utils.client_types import (
     FUMEN_DETAIL_CLIENT_TYPES,
@@ -1204,6 +1205,13 @@ async def sync_fumen_details(
                     .values(**case_values)
                     .execution_options(synchronize_session=False)
                 )
+                if "sha256" in cols_key or "md5" in cols_key:
+                    # Hash supplementation changes canonical identity of table members.
+                    await record_hash_tables(
+                        db,
+                        sha256s=[vals.get("sha256") or (hv if hash_col is Fumen.sha256 else None) for hv, vals in hash_entries],
+                        md5s=[vals.get("md5") or (hv if hash_col is Fumen.md5 else None) for hv, vals in hash_entries],
+                    )
 
         enriched_count += len(entries)
 
@@ -1215,6 +1223,14 @@ async def sync_fumen_details(
     inserted_count = len(new_rows)
 
     await db.flush()
+    if new_rows or any("sha256" in columns or "md5" in columns for columns in update_groups):
+        from app.services.table_import import _backfill_user_scores_for_hashes
+
+        # Cached chart uploads cannot repair a deleted/recreated fumen on resend.
+        # Resolve the hashes touched by this metadata batch without moving score dates.
+        await _backfill_user_scores_for_hashes(
+            db, sha256s=set(all_sha256s), md5s=set(all_md5s),
+        )
     await db.commit()
 
     return FumenDetailSyncResponse(
@@ -1368,6 +1384,8 @@ async def supplement_fumen_hashes(
                     sa.text("UPDATE user_scores SET fumen_id = :canonical_id WHERE fumen_id = :duplicate_id"),
                     {"canonical_id": sha256_row.fumen_id, "duplicate_id": md5_only_row.fumen_id},
                 )
+                # Identity merge: force revisions of both fumens' tables before the cascade.
+                await record_fumen_tables(db, [sha256_row.fumen_id, md5_only_row.fumen_id], force=True)
                 await db.execute(
                     sa.delete(Fumen).where(Fumen.fumen_id == md5_only_row.fumen_id)
                 )
@@ -1391,6 +1409,7 @@ async def supplement_fumen_hashes(
                 .values(sha256=case_expr)
                 .execution_options(synchronize_session=False)
             )
+            await record_hash_tables(db, md5s=md5s_to_update)
             supplemented += len(md5s_to_update)
             newly_supplemented_md5s.update(md5s_to_update)
 
@@ -1417,6 +1436,7 @@ async def supplement_fumen_hashes(
             .values(md5=case_expr)
             .execution_options(synchronize_session=False)
         )
+        await record_hash_tables(db, sha256s=sha256s_needing_md5)
         supplemented += len(sha256s_needing_md5)
         newly_supplemented_md5s.update(
             sha256_to_md5[s] for s in sha256s_needing_md5 if s in sha256_to_md5

@@ -1,5 +1,4 @@
 """Rankings API router."""
-import asyncio
 import hashlib
 import json
 import uuid
@@ -24,16 +23,15 @@ from app.services.ranking_dashboard import (
     build_user_contribution_rows,
     build_user_contribution_rows_at_date,
     compute_exp_progress_fields,
-    get_user_ranking_version,
 )
 from app.services.rating_derived_data import (
     fetch_user_table_rating_history_points,
-    has_fresh_user_table_rating_derived_data,
 )
+from app.utils.response_cache import ResponseCache
+from app.utils.timing import timed_endpoint
 
 router = APIRouter(prefix="/rankings", tags=["rankings"])
-_CONTRIBUTION_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
-_HISTORY_REBUILD_LOCKS: dict[uuid.UUID, asyncio.Lock] = {}
+_CONTRIBUTION_CACHE: ResponseCache[tuple[Any, ...], dict[str, Any]] = ResponseCache(2048, 3600)
 # RankingConfig is loaded once at process startup and is immutable for the
 # process lifetime (see _get_config_or_503 usage throughout this file), so
 # the calc-params fingerprint only needs to be computed once per table_slug.
@@ -186,15 +184,6 @@ async def _resolve_target_user(
     return target_user
 
 
-def _get_history_rebuild_lock(user_id: uuid.UUID) -> asyncio.Lock:
-    """Return the process-local singleflight lock for history rebuilds."""
-    lock = _HISTORY_REBUILD_LOCKS.get(user_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        _HISTORY_REBUILD_LOCKS[user_id] = lock
-    return lock
-
-
 def _trim_leading_empty_rating_points(points: list[Any]) -> list[Any]:
     """Drop leading zero-rating points so charts start at the first real rating state."""
     for index, point in enumerate(points):
@@ -312,9 +301,141 @@ async def get_calc_params(table_slug: str) -> dict[str, Any]:
     return body
 
 
+async def _load_build_rows(user_id, db):
+    """Load the user's derived-state rows and their ranking generations in one query.
+
+    A ranking row matters only for a table that also has a derived-state row
+    (``_table_build_compatible`` rejects a missing derived row first), so a left
+    join from derived state is sufficient and saves a round trip per read.
+    """
+    from sqlalchemy import and_
+
+    from app.models.ranking import UserRanking, UserRatingDerivedState
+
+    rows = (await db.execute(
+        select(UserRatingDerivedState, UserRanking.table_id, UserRanking.source_version)
+        .outerjoin(UserRanking, and_(
+            UserRanking.user_id == UserRatingDerivedState.user_id,
+            UserRanking.table_id == UserRatingDerivedState.table_id,
+        ))
+        .where(UserRatingDerivedState.user_id == user_id)
+        .execution_options(populate_existing=True)
+    )).all()
+    derived = {row[0].table_id: row[0] for row in rows}
+    rankings = {ranking_table: version for _derived, ranking_table, version in rows if ranking_table is not None}
+    return derived, rankings
+
+
+def _table_build_compatible(table_id, state, derived, rankings, fingerprint) -> bool:
+    """Return whether a table's stored build may be served for this state."""
+    from app.services.rating_derived_data import (
+        RATING_DERIVED_SCHEMA_VERSION,
+        _requires_full_rating_derived_rebuild,
+    )
+
+    if state is None:
+        return False
+    stored = derived.get(table_id)
+    if _requires_full_rating_derived_rebuild(
+        stored, schema_version=RATING_DERIVED_SCHEMA_VERSION, config_fingerprint=fingerprint,
+    ):
+        return False
+    if table_id not in rankings:
+        return False
+    if state.legacy:
+        return True
+    return rankings[table_id] == state.applied_version and stored.source_version == state.applied_version
+
+
+async def _history_build_compatible(user_id, table_id, config, state, db):
+    """Validate the table's stored generation and schema inside the caller's snapshot."""
+    from app.services.rating_derived_data import _ranking_config_fingerprint
+
+    if state is None:
+        return False
+    derived, rankings = await _load_build_rows(user_id, db)
+    return _table_build_compatible(table_id, state, derived, rankings, _ranking_config_fingerprint(config))
+
+
+async def _tables_build_compatible(user_id, table_ids, config, state, db) -> bool:
+    """Validate several tables with one load of the user's build rows."""
+    from app.services.rating_derived_data import _ranking_config_fingerprint
+
+    if state is None:
+        return False
+    derived, rankings = await _load_build_rows(user_id, db)
+    fingerprint = _ranking_config_fingerprint(config)
+    return all(_table_build_compatible(table_id, state, derived, rankings, fingerprint) for table_id in table_ids)
+
+
+async def _published_tables_status(user_id, table_ids, config, db):
+    """Reserve a missing or incompatible build without waiting for the broker."""
+    from app.models.ranking import UserRankingRecalcState
+    from app.routers.sync import _schedule_ranking_recalculation
+    from app.services.recalc_generation import (
+        request_full,
+        request_if_missing,
+        reserve_read_wakeup,
+    )
+
+    state = await db.get(UserRankingRecalcState, user_id)
+    compatible = await _tables_build_compatible(user_id, table_ids, config, state, db)
+    if state is None:
+        dispatch = await request_if_missing(db, user_id)
+        await db.commit()
+        if dispatch:
+            _schedule_ranking_recalculation(user_id)
+        state = await db.get(UserRankingRecalcState, user_id)
+    elif not compatible and (state.legacy or state.requested_version == state.applied_version):
+        state = (await db.execute(
+            select(UserRankingRecalcState).where(UserRankingRecalcState.user_id == user_id).with_for_update().execution_options(populate_existing=True)
+        )).scalar_one()
+        if (state.legacy or state.requested_version == state.applied_version) and not await _tables_build_compatible(user_id, table_ids, config, state, db):
+            await request_full(db, user_id)
+            await db.commit()
+            _schedule_ranking_recalculation(user_id)
+            await db.refresh(state)
+    elif state.requested_version > state.applied_version and not state.legacy:
+        if await reserve_read_wakeup(db, user_id):
+            await db.commit()
+            _schedule_ranking_recalculation(user_id)
+    pending = state is None or not compatible or (
+        not state.legacy and state.requested_version > state.applied_version
+    )
+    return compatible, pending, state.applied_version if state else None
+
+
+async def _published_history_status(user_id, table_id, config, db):
+    """Single-table form of ``_published_tables_status``."""
+    return await _published_tables_status(user_id, [table_id], config, db)
+
+
+async def _read_published_history(user_id, table_cfg, config, from_date, to_date, db):
+    """Read generation metadata and checkpoints from one read-only snapshot."""
+    from app.models.ranking import UserRankingRecalcState
+
+    engine = db.bind if hasattr(db.bind, "connect") else db.bind.engine
+    # Release the request's read transaction before checking out the snapshot.
+    await db.rollback()
+    async with engine.connect() as connection:
+        await connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        async with AsyncSession(bind=connection, expire_on_commit=False) as snapshot:
+            state = await snapshot.get(UserRankingRecalcState, user_id)
+            compatible = await _history_build_compatible(user_id, table_cfg.table_id, config, state, snapshot)
+            pending = state is None or not compatible or (
+                not state.legacy and state.requested_version > state.applied_version
+            )
+            points = await fetch_user_table_rating_history_points(
+                user_id, table_cfg.table_id, from_date, to_date,
+                config.exp_level_step, table_cfg.max_level, snapshot,
+            ) if compatible else []
+            return points, pending, state.applied_version if state else None
+
+
 # ── GET /rankings/{table_slug} ────────────────────────────────────────────────
 
 @router.get("/{table_slug}/history")
+@timed_endpoint("api.rankings.history")
 async def get_ranking_history(
     table_slug: str,
     from_: date = Query(..., alias="from"),
@@ -324,11 +445,6 @@ async def get_ranking_history(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Return day-by-day EXP/Rating/BMSFORCE for a user over [from, to]."""
-    from app.services.ranking_calculator import (
-        compute_ranking_history_for_user,
-        recalculate_user,
-    )
-
     config = _get_config_or_503()
 
     target_user = await _resolve_target_user(user_id, current_user, db)
@@ -341,71 +457,26 @@ async def get_ranking_history(
     if table_cfg is None:
         raise HTTPException(status_code=404, detail=f"Table '{table_slug}' not found")
 
-    can_use_derived = all(
-        hasattr(table_cfg, attr)
-        for attr in ("table_id", "max_level")
+    target_id = target_user.id
+    await _published_history_status(target_id, table_cfg.table_id, config, db)
+    points, pending, generation = await _read_published_history(
+        target_id, table_cfg, config, from_, to, db,
     )
-    use_derived = can_use_derived and await has_fresh_user_table_rating_derived_data(
-        target_user.id,
-        table_cfg.table_id,
-        db,
-    )
-    if can_use_derived and not use_derived:
-        rebuild_failed = False
-        async with _get_history_rebuild_lock(target_user.id):
-            use_derived = await has_fresh_user_table_rating_derived_data(
-                target_user.id,
-                table_cfg.table_id,
-                db,
-            )
-            if not use_derived:
-                try:
-                    await recalculate_user(target_user.id, config, db)
-                    await db.commit()
-                except Exception:
-                    await db.rollback()
-                    rebuild_failed = True
-                else:
-                    use_derived = await has_fresh_user_table_rating_derived_data(
-                        target_user.id,
-                        table_cfg.table_id,
-                        db,
-                    )
-
-        if rebuild_failed:
-            use_derived = False
-
-    if use_derived:
-        points = await fetch_user_table_rating_history_points(
-            target_user.id,
-            table_cfg.table_id,
-            from_,
-            to,
-            config.exp_level_step,
-            table_cfg.max_level,
-            db,
-        )
-    else:
-        points = await compute_ranking_history_for_user(
-            target_user.id,
-            table_cfg,
-            config,
-            from_,
-            to,
-            db,
-        )
     points = _trim_leading_empty_rating_points(points)
 
     return {
         "table_slug": table_slug,
-        "user_id": str(target_user.id),
+        "user_id": str(target_id),
         "from": from_.isoformat(),
         "to": to.isoformat(),
         "points": _serialize_rating_history_points(points),
+        "pending": pending,
+        "generation_identity": generation,
     }
 
 
 @router.get("/{table_slug}/me")
+@timed_endpoint("api.rankings.me")
 async def get_my_rank(
     table_slug: str,
     user_id: uuid.UUID | None = Query(None, description="Target user ID"),
@@ -554,6 +625,7 @@ async def get_my_rank(
 
 
 @router.get("/{table_slug}/me/contributions")
+@timed_endpoint("api.rankings.contributions")
 async def get_my_contributions(
     table_slug: str,
     metric: str = Query("exp", pattern="^(exp|rating)$"),
@@ -579,93 +651,92 @@ async def get_my_contributions(
     if table_cfg is None:
         raise HTTPException(status_code=404, detail=f"Table '{table_slug}' not found")
 
-    table_row = await db.execute(
-        text("SELECT symbol FROM difficulty_tables WHERE id = :table_id"),
-        {"table_id": str(table_cfg.table_id)},
-    )
-    table_symbol = table_row.scalar_one_or_none() or ""
+    from app.models.ranking import UserRanking
+    from app.services.rating_derived_data import _ranking_config_fingerprint
+    from app.services.recalc_generation import live_read_snapshot
 
-    max_synced_at, calculated_at = await get_user_ranking_version(target_user.id, table_cfg.table_id, db)
-    effective_sort_by = "value" if scope == "top" else sort_by
-    effective_sort_dir = "desc" if scope == "top" else sort_dir
-    effective_page = 1 if scope == "all" else page
-    effective_limit = limit if scope == "top" else 0
-    cache_key = (
-        str(target_user.id),
-        table_slug,
-        metric,
-        scope,
-        effective_sort_by,
-        effective_sort_dir,
-        effective_page,
-        effective_limit,
-        query or "",
-        max_synced_at,
-        calculated_at,
-        as_of.isoformat() if as_of else None,
-    )
-    cached = _CONTRIBUTION_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    if as_of is None:
-        payload = await build_user_contribution_rows(
-            user_id=target_user.id,
-            table_cfg=table_cfg,
-            db=db,
-            metric=metric,
-            scope=scope,
-            sort_by=effective_sort_by,
-            sort_dir=effective_sort_dir,
-            page=page,
-            limit=limit,
-            query=query,
-            table_symbol=table_symbol,
+    target_id = target_user.id
+    await _published_history_status(target_id, table_cfg.table_id, config, db)
+    async with live_read_snapshot(db, target_id, table_cfg.table_id) as (snapshot, state, _user, table):
+        db = snapshot
+        generation = state.requested_version if state else None
+        revision = table.rating_content_revision if table else None
+        table_symbol = table.symbol if table and table.symbol else ""
+        ranking = await snapshot.get(UserRanking, (target_id, table_cfg.table_id))
+        calculated_at = ranking.calculated_at.isoformat() if ranking and ranking.calculated_at else None
+        effective_sort_by = "value" if scope == "top" else sort_by
+        effective_sort_dir = "desc" if scope == "top" else sort_dir
+        effective_page = 1 if scope == "all" else page
+        effective_limit = limit if scope == "top" else 0
+        cache_key = (
+            str(target_id), table_slug, metric, scope, effective_sort_by, effective_sort_dir,
+            effective_page, effective_limit, query or "", generation, revision, state.published_version if state else None,
+            _ranking_config_fingerprint(config), as_of.isoformat() if as_of else None,
         )
-    else:
-        payload = await build_user_contribution_rows_at_date(
-            user_id=target_user.id,
-            table_cfg=table_cfg,
-            db=db,
-            metric=metric,
-            scope=scope,
-            sort_by=effective_sort_by,
-            sort_dir=effective_sort_dir,
-            page=page,
-            limit=limit,
-            query=query,
-            table_symbol=table_symbol,
-            as_of=as_of,
-            exp_level_step=config.exp_level_step,
-        )
+        cached = _CONTRIBUTION_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
 
-    # For historical snapshots, compute the dan title as of that date.
-    hist_dan_deco: dict | None = None
-    if as_of is not None:
-        hist_dan_title = await check_dan_clearance(target_user.id, table_cfg, config, db, as_of=as_of)
-        hist_dan_cfg = table_cfg
-        if table_cfg.cross_dan_peer:
-            peer_cfg = config.get_table_by_slug(table_cfg.cross_dan_peer)
-            if peer_cfg is not None:
-                peer_dan_title = await check_dan_clearance(target_user.id, peer_cfg, config, db, as_of=as_of)
-                hist_dan_title, hist_dan_cfg = _best_dan_across_tables(
-                    hist_dan_title, table_cfg, peer_dan_title, peer_cfg
-                )
-        hist_dan_deco = _resolve_dan_decoration(hist_dan_title, hist_dan_cfg, config)
+        if as_of is None:
+            payload = await build_user_contribution_rows(
+                user_id=target_id,
+                table_cfg=table_cfg,
+                db=db,
+                metric=metric,
+                scope=scope,
+                sort_by=effective_sort_by,
+                sort_dir=effective_sort_dir,
+                page=page,
+                limit=limit,
+                query=query,
+                table_symbol=table_symbol,
+            )
+        else:
+            payload = await build_user_contribution_rows_at_date(
+                user_id=target_id,
+                table_cfg=table_cfg,
+                db=db,
+                metric=metric,
+                scope=scope,
+                sort_by=effective_sort_by,
+                sort_dir=effective_sort_dir,
+                page=page,
+                limit=limit,
+                query=query,
+                table_symbol=table_symbol,
+                as_of=as_of,
+                exp_level_step=config.exp_level_step,
+            )
 
-    response = {
-        "table_slug": table_slug,
-        "metric": metric,
-        "scope": scope,
-        "calculated_at": calculated_at,
-        "snapshot_date": as_of.isoformat() if as_of else None,
-        "snapshot_mode": "historical" if as_of else "current",
-        "is_current_snapshot": as_of is None,
-        **({"dan_decoration": hist_dan_deco} if as_of is not None else {}),
-        **payload,
-    }
-    _CONTRIBUTION_CACHE[cache_key] = response
-    return response
+        # For historical snapshots, compute the dan title as of that date.
+        hist_dan_deco: dict | None = None
+        if as_of is not None:
+            hist_dan_title = await check_dan_clearance(target_id, table_cfg, config, db, as_of=as_of)
+            hist_dan_cfg = table_cfg
+            if table_cfg.cross_dan_peer:
+                peer_cfg = config.get_table_by_slug(table_cfg.cross_dan_peer)
+                if peer_cfg is not None:
+                    peer_dan_title = await check_dan_clearance(target_id, peer_cfg, config, db, as_of=as_of)
+                    hist_dan_title, hist_dan_cfg = _best_dan_across_tables(
+                        hist_dan_title, table_cfg, peer_dan_title, peer_cfg
+                    )
+            hist_dan_deco = _resolve_dan_decoration(hist_dan_title, hist_dan_cfg, config)
+
+        response = {
+            "table_slug": table_slug,
+            "metric": metric,
+            "scope": scope,
+            "calculated_at": calculated_at,
+            "generation_identity": generation,
+            "content_identity": revision,
+            "snapshot_date": as_of.isoformat() if as_of else None,
+            "snapshot_mode": "historical" if as_of else "current",
+            "is_current_snapshot": as_of is None,
+            **({"dan_decoration": hist_dan_deco} if as_of is not None else {}),
+            **payload,
+        }
+        _CONTRIBUTION_CACHE[cache_key] = response
+        return response
 
 
 @router.get("/{table_slug}")

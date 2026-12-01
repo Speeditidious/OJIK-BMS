@@ -38,6 +38,27 @@ def recalculate_user_rankings(self, user_id: str) -> dict:
             return {"status": "failed", "user_id": user_id, "error": str(exc)}
 
 
+@celery_app.task(name="app.tasks.ranking_calculator.reconcile_pending_rankings")
+def reconcile_pending_rankings() -> int:
+    """Wake a bounded set of abandoned or retryable ranking requests."""
+    return _run_async(_async_reconcile_pending_rankings())
+
+
+async def _async_reconcile_pending_rankings() -> int:
+    from app.core.database import AsyncSessionLocal
+    from app.services.recalc_generation import reserve_due
+
+    async with AsyncSessionLocal() as db:
+        user_ids = await reserve_due(db)
+        await db.commit()
+    for user_id in user_ids:
+        try:
+            recalculate_user_rankings.delay(str(user_id))
+        except Exception:
+            logger.warning("Failed to dispatch pending ranking request", exc_info=True)
+    return len(user_ids)
+
+
 @celery_app.task(
     name="app.tasks.ranking_calculator.recalculate_all_rankings",
     bind=True,
@@ -59,15 +80,26 @@ def recalculate_all_rankings(self, table_slug: str | None = None, log_id: str | 
 
 
 async def _async_recalculate_user(user_id: uuid.UUID) -> dict:
-    from app.core.database import AsyncSessionLocal
-    from app.services.ranking_calculator import recalculate_user
+    from app.core.database import AsyncSessionLocal, engine
     from app.services.ranking_config import init_ranking_config
+    from app.services.recalc_generation import (
+        calculate_and_publish,
+        reserve_read_wakeup,
+    )
 
     async with AsyncSessionLocal() as db:
         config = await init_ranking_config(db)
-        await recalculate_user(user_id, config, db)
-        await db.commit()
+    if not await calculate_and_publish(engine, user_id, config):
+        return {"status": "pending", "user_id": str(user_id), "tables": len(config.tables)}
 
+    async with AsyncSessionLocal() as db:
+        follow_up = await reserve_read_wakeup(db, user_id)
+        await db.commit()
+    if follow_up:
+        try:
+            recalculate_user_rankings.delay(str(user_id))
+        except Exception:
+            logger.warning("Failed to dispatch ranking follow-up", exc_info=True)
     logger.info(f"Ranking recalculated for user {user_id}")
     return {"status": "ok", "user_id": str(user_id), "tables": len(config.tables)}
 
@@ -93,18 +125,15 @@ async def _mark_rank_log_failed(log_id: uuid.UUID, error_message: str) -> None:
 
 
 async def _async_recalculate_all(table_slug: str | None = None, log_id: uuid.UUID | None = None) -> dict:
-    from app.core.database import AsyncSessionLocal
+    from app.core.database import AsyncSessionLocal, engine
     from app.services.admin_action_log import (
         append_line,
         refresh_parent_status,
         set_status,
     )
-    from app.services.ranking_calculator import (
-        recalculate_table_bulk,
-        select_ranking_user_ids,
-    )
+    from app.services.ranking_calculator import select_ranking_user_ids
     from app.services.ranking_config import init_ranking_config
-    from app.services.rating_derived_data import rebuild_user_rating_derived_data
+    from app.services.recalc_generation import calculate_and_publish, request_full
 
     total_users = 0
     derived_rebuilds = 0
@@ -138,20 +167,14 @@ async def _async_recalculate_all(table_slug: str | None = None, log_id: uuid.UUI
                 if parent_log_id:
                     await refresh_parent_status(parent_log_id)
             return result
-        for table_cfg in targets:
-            if log_id:
-                await append_line(log_id, f"Recalculating table {table_cfg.slug}")
-            count = await recalculate_table_bulk(table_cfg, config, db, rebuild_derived=False)
+        user_ids = sorted(await select_ranking_user_ids(db), key=str)
+        await db.commit()
+        for user_id in user_ids:
+            await request_full(db, user_id)
             await db.commit()
-            total_users += count
-            logger.info(f"Bulk ranking recalculated for table '{table_cfg.slug}': {count} users")
-            if log_id:
-                await append_line(log_id, f"Table {table_cfg.slug}: {count} users")
-
-        for user_id in sorted(await select_ranking_user_ids(db), key=str):
-            await rebuild_user_rating_derived_data(user_id, config, db)
-            await db.commit()
-            derived_rebuilds += 1
+            if await calculate_and_publish(engine, user_id, config):
+                derived_rebuilds += 1
+        total_users = len(user_ids) * len(targets)
 
     result = {
         "status": "ok",

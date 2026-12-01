@@ -19,7 +19,8 @@ import {
 import { TableRatingChangeSection } from "@/components/dashboard/TableRatingChangeSection";
 import { useDayStatSheetPrefs, useUpdateDayStatSheetPrefs } from "@/hooks/use-preferences";
 import { useMyRank } from "@/hooks/use-rankings";
-import { useRatingBreakdown } from "@/hooks/use-analysis";
+import { useCoherentRatingBreakdowns } from "@/hooks/use-coherent-rating-breakdowns";
+import { RatingPendingNote } from "@/components/dashboard/RatingPendingNote";
 import { useGoalAchievements } from "@/hooks/use-goals";
 import { GoalCard } from "@/components/goals/GoalCard";
 import { useAuthStore } from "@/stores/auth";
@@ -32,7 +33,7 @@ import {
 } from "@/lib/day-stat-sheet-export-core.mjs";
 import type { ScoreUpdatesResponse } from "@/types";
 import type { ClientTypeFilter } from "@/hooks/use-analysis";
-import type { DanDecoration } from "@/lib/ranking-types";
+import type { DanDecoration, RatingBreakdownResponse } from "@/lib/ranking-types";
 import { cn } from "@/lib/utils";
 
 interface RankingTableMeta {
@@ -51,7 +52,6 @@ interface TableHeaderSlotData {
 }
 
 interface TableBmsforceChangeData {
-  slug: string;
   delta: number | null;
   hasExpChange: boolean;
   hasRatingChange: boolean;
@@ -68,6 +68,7 @@ interface DayStatSheetProps {
   rankingTables: RankingTableMeta[];
   daySummary: DaySummaryData | null | undefined;
   scoreUpdatesData: ScoreUpdatesResponse | null | undefined;
+  ratingUpdatesPending?: boolean;
 }
 
 const DEFAULT_EXPORT_OPTIONS: DayStatSheetExportOptions = {
@@ -110,36 +111,16 @@ function TableHeaderDataLoader({
   return null;
 }
 
-function TableBmsforceChangeLoader({
-  table,
-  userId,
-  date,
-  onData,
-}: {
-  table: RankingTableMeta;
-  userId: string;
-  date: string;
-  onData: (data: TableBmsforceChangeData) => void;
-}) {
-  const { data } = useRatingBreakdown({ tableSlug: table.slug, date, userId });
-
-  useEffect(() => {
-    if (data) {
-      const total = data.bmsforce_breakdown?.total ?? 0;
-      const ratingDelta = data.current.rating - data.previous.rating;
-      const expDelta = data.current.exp - data.previous.exp;
-      onData({
-        slug: table.slug,
-        delta: Math.abs(total) > 1e-9 ? total : null,
-        hasExpChange: Math.abs(expDelta) > 1e-9,
-        hasRatingChange: Math.abs(ratingDelta) > 1e-9,
-        hasBmsforceChange: Math.abs(total) > 1e-9,
-      });
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data]);
-
-  return null;
+function toBmsforceChange(data: RatingBreakdownResponse): TableBmsforceChangeData {
+  const total = data.bmsforce_breakdown?.total ?? 0;
+  const ratingDelta = data.current.rating - data.previous.rating;
+  const expDelta = data.current.exp - data.previous.exp;
+  return {
+    delta: Math.abs(total) > 1e-9 ? total : null,
+    hasExpChange: Math.abs(expDelta) > 1e-9,
+    hasRatingChange: Math.abs(ratingDelta) > 1e-9,
+    hasBmsforceChange: Math.abs(total) > 1e-9,
+  };
 }
 
 // ── Site branding ─────────────────────────────────────────────────────────────
@@ -251,6 +232,7 @@ export function DayStatSheet({
   rankingTables,
   daySummary,
   scoreUpdatesData,
+  ratingUpdatesPending = false,
 }: DayStatSheetProps) {
   const { t } = useTranslation();
   const { data: dayNote } = useDayNote(userId, date);
@@ -271,14 +253,9 @@ export function DayStatSheet({
 
   // ── Lifted state (was inside HeaderCard) ──────────────────────────────────
   const [tableDataMap, setTableDataMap] = useState<Record<string, TableHeaderSlotData>>({});
-  const [bmsforceChangeMap, setBmsforceChangeMap] = useState<Record<string, TableBmsforceChangeData>>({});
 
   const handleData = useCallback((data: TableHeaderSlotData) => {
     setTableDataMap((prev) => ({ ...prev, [data.slug]: data }));
-  }, []);
-
-  const handleChangeData = useCallback((data: TableBmsforceChangeData) => {
-    setBmsforceChangeMap((prev) => ({ ...prev, [data.slug]: data }));
   }, []);
 
   const prefs = useDayStatSheetPrefs();
@@ -307,6 +284,17 @@ export function DayStatSheet({
       .filter((t): t is RankingTableMeta => t != null);
   }, [prefs.day_sheet_tables, rankingTables]);
 
+  // ── Live per-table breakdowns, held to one generation ──────────────────────
+  const breakdowns = useCoherentRatingBreakdowns(
+    selectedTables.map((table) => table.slug),
+    date,
+    userId,
+  );
+  const bmsforceChangeMap: Record<string, TableBmsforceChangeData> = {};
+  for (const [slug, breakdown] of Object.entries(breakdowns.bySlug)) {
+    if (breakdown.data) bmsforceChangeMap[slug] = toBmsforceChange(breakdown.data);
+  }
+
   // ── Dan badges with optional user-defined ordering ─────────────────────────
   const danBadges = useMemo(() => {
     const seen = new Set<string>();
@@ -329,26 +317,18 @@ export function DayStatSheet({
   }, [selectedTables, tableDataMap, prefs.day_sheet_dan_order]);
 
   // ── BMSFORCE items ─────────────────────────────────────────────────────────
-  const bmsforceItems = useMemo(
-    () =>
-      selectedTables.map((t) => ({
-        slug: t.slug,
-        displayName: t.display_name,
-        bmsforce: tableDataMap[t.slug]?.bmsforce ?? null,
-        delta: bmsforceChangeMap[t.slug]?.delta ?? null,
-      })),
-    [selectedTables, tableDataMap, bmsforceChangeMap],
-  );
+  const bmsforceItems = selectedTables.map((t) => ({
+    slug: t.slug,
+    displayName: t.display_name,
+    bmsforce: tableDataMap[t.slug]?.bmsforce ?? null,
+    delta: bmsforceChangeMap[t.slug]?.delta ?? null,
+  }));
 
-  const showRatingChangeArea = useMemo(
-    () =>
-      shouldShowRatingChangeArea({
-        selectedTableSlugs: selectedTables.map((table) => table.slug),
-        tableChangesBySlug: bmsforceChangeMap,
-        mode: prefs.day_sheet_rating_display_mode,
-      }),
-    [selectedTables, bmsforceChangeMap, prefs.day_sheet_rating_display_mode],
-  );
+  const showRatingChangeArea = shouldShowRatingChangeArea({
+    selectedTableSlugs: selectedTables.map((table) => table.slug),
+    tableChangesBySlug: bmsforceChangeMap,
+    mode: prefs.day_sheet_rating_display_mode,
+  });
 
   // display_texts of dan badges available for ordering in toolbar
   const availableDans = useMemo(() => danBadges.map((d) => d.display_text), [danBadges]);
@@ -429,15 +409,9 @@ export function DayStatSheet({
       {selectedTables.map((t) => (
         <TableHeaderDataLoader key={t.slug} table={t} userId={userId} onData={handleData} />
       ))}
-      {selectedTables.map((t) => (
-        <TableBmsforceChangeLoader
-          key={`change-${t.slug}`}
-          table={t}
-          userId={userId}
-          date={date}
-          onData={handleChangeData}
-        />
-      ))}
+
+      {/* Outside the export canvas, so saved images do not include it. */}
+      {breakdowns.mismatched && <RatingPendingNote />}
 
       {/* Toolbar — outside export canvas */}
       <DayStatSheetToolbar
@@ -506,7 +480,7 @@ export function DayStatSheet({
 
         {daySummary && (
           <div data-day-sheet-section="summary" data-day-sheet-split-block>
-            <DayStatGrid daySummary={daySummary} />
+            <DayStatGrid daySummary={daySummary} ratingUpdatesPending={ratingUpdatesPending} />
           </div>
         )}
 
@@ -577,7 +551,8 @@ export function DayStatSheet({
                 key={table.slug}
                 tableSlug={table.slug}
                 tableDisplayName={table.display_name}
-                date={date}
+                data={breakdowns.bySlug[table.slug]?.data}
+                isLoading={breakdowns.bySlug[table.slug]?.isLoading ?? false}
                 userId={userId}
                 showExpInfo={prefs.day_sheet_show_exp_info}
                 showRatingInfo={prefs.day_sheet_show_rating_info}

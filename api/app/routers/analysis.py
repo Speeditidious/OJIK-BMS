@@ -2,6 +2,7 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 from datetime import date as date_cls
+from types import SimpleNamespace
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -15,6 +16,7 @@ from app.models.course import Course
 from app.models.difficulty_table import DifficultyTable, UserFavoriteDifficultyTable
 from app.models.fumen import Fumen, FumenTableEntry
 from app.models.goal import UserGoal
+from app.models.ranking import UserRankingRecalcState, UserRatingUpdateDaily
 from app.models.score import UserPlayerStats, UserScore
 from app.models.user import User
 from app.services.clear_type_display import display_clear_type
@@ -34,8 +36,6 @@ from app.services.ranking_config import get_ranking_config
 from app.services.ranking_dashboard import (
     compute_rating_breakdown,
     compute_rating_updates,
-    compute_rating_updates_aggregated,
-    get_user_ranking_version,
     resolve_best_state_row,
     resolve_best_state_timestamps,
 )
@@ -44,9 +44,6 @@ from app.services.rating_derived_data import (
     fetch_user_rating_update_daily,
     fetch_user_rating_update_tables_for_date,
     fetch_user_table_rating_update_daily,
-    has_bmz_scores,
-    has_fresh_user_rating_derived_data,
-    has_fresh_user_table_rating_derived_data,
 )
 from app.services.score_history import is_play_count_only_update
 from app.services.table_level_order import (
@@ -76,12 +73,14 @@ from app.utils.client_types import (
     stats_client_type,
 )
 from app.utils.course_notes import course_notes_total
+from app.utils.response_cache import ResponseCache
 from app.utils.score_rank import max_minus_score, notes_from_judgments
+from app.utils.timing import timed_endpoint
 
 router = APIRouter(prefix="/analysis", tags=["analysis"])
-_RATING_UPDATES_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
-_RATING_UPDATES_AGG_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
-_RATING_BREAKDOWN_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_RATING_UPDATES_CACHE: ResponseCache[tuple[Any, ...], dict[str, Any]] = ResponseCache(2048, 3600)
+_RATING_UPDATES_AGG_CACHE: ResponseCache[tuple[Any, ...], dict[str, Any]] = ResponseCache(2048, 3600)
+_RATING_BREAKDOWN_CACHE: ResponseCache[tuple[Any, ...], dict[str, Any]] = ResponseCache(2048, 3600)
 _CUSTOM_RANGE_MAX_DAYS = 730
 
 
@@ -98,6 +97,69 @@ def _rating_count_map(rows: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
+async def _published_aggregate_status(user_id, ranking_tables, db):
+    """Check all published tables without replaying score history."""
+    from app.routers.rankings import _published_tables_status
+
+    return await _published_tables_status(
+        user_id, [table.table_id for table in ranking_tables], get_ranking_config(), db,
+    )
+
+
+async def _read_published_aggregate(user_id, ranking_tables, config, from_date, to_date, target_date, db):
+    """Read aggregate rows and their published identity from one snapshot."""
+    from app.routers.rankings import _load_build_rows, _table_build_compatible
+    from app.services.rating_derived_data import _ranking_config_fingerprint
+
+    engine = db.bind if hasattr(db.bind, "connect") else db.bind.engine
+    # These are GET-only sessions; preserve already loaded objects for the caller.
+    expire_on_commit = db.sync_session.expire_on_commit
+    db.sync_session.expire_on_commit = False
+    try:
+        await db.commit()
+    finally:
+        db.sync_session.expire_on_commit = expire_on_commit
+    async with engine.connect() as connection:
+        await connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        async with AsyncSession(bind=connection, expire_on_commit=False) as snapshot:
+            state = await snapshot.get(UserRankingRecalcState, user_id)
+            compatible = state is not None
+            build_identity = []
+            derived_rows, rankings = await _load_build_rows(user_id, snapshot)
+            fingerprint = _ranking_config_fingerprint(config)
+            for table in ranking_tables:
+                if not _table_build_compatible(table.table_id, state, derived_rows, rankings, fingerprint):
+                    compatible = False
+                derived = derived_rows.get(table.table_id)
+                build_identity.append((
+                    table.table_id,
+                    derived.schema_version if derived else None,
+                    derived.config_fingerprint if derived else None,
+                    derived.source_version if derived else None,
+                    derived.rating_content_revision if derived else None,
+                ))
+            pending = state is None or not compatible or (
+                not state.legacy and state.requested_version > state.applied_version
+            )
+            generation = state.applied_version if state else None
+            publication = state.published_version if state else None
+            cache_key = (user_id, tuple(build_identity), generation, publication, pending, compatible, from_date, to_date, target_date)
+            cached = _RATING_UPDATES_AGG_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+            if target_date is not None:
+                response = {
+                    "date": target_date.isoformat(),
+                    "count": await fetch_user_rating_update_count_for_date(user_id, target_date, snapshot) if compatible else 0,
+                    "tables": await fetch_user_rating_update_tables_for_date(user_id, target_date, ranking_tables, snapshot) if compatible else [],
+                }
+            else:
+                response = {"dates": await fetch_user_rating_update_daily(user_id, from_date, to_date, snapshot) if compatible else []}
+            response.update(pending=pending, generation_identity=generation, published_version=publication)
+            _RATING_UPDATES_AGG_CACHE[cache_key] = response
+            return response
+
+
 async def _fetch_aggregated_rating_update_rows(
     target_user: User,
     ranking_tables,
@@ -105,23 +167,15 @@ async def _fetch_aggregated_rating_update_rows(
     to_date: date_cls,
     db: AsyncSession,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Return overview rating-update rows and whether derived data is pending."""
-    table_ids = [table.table_id for table in ranking_tables]
-    if not table_ids:
+    """Return published overview rating-update rows and pending status."""
+    if not ranking_tables:
         return [], False
-    use_derived = await has_fresh_user_rating_derived_data(target_user.id, table_ids, db)
-    if use_derived:
-        return await fetch_user_rating_update_daily(target_user.id, from_date, to_date, db), False
-
-    if await has_bmz_scores(target_user.id, db):
-        payload = await compute_rating_updates_aggregated(
-            user_id=target_user.id, ranking_tables=ranking_tables, db=db,
-            from_date=from_date, to_date=to_date,
-            excluded_dates=_rating_update_excluded_dates(target_user),
-        )
-        return payload.get("dates", []), False
-
-    return [], True
+    user_id = target_user.id
+    await _published_aggregate_status(user_id, ranking_tables, db)
+    response = await _read_published_aggregate(
+        user_id, ranking_tables, get_ranking_config(), from_date, to_date, None, db,
+    )
+    return response["dates"], response["pending"]
 
 
 async def _resolve_target_user(
@@ -412,32 +466,6 @@ def _build_fumen_aggregate(
             "sort_recorded_at": sort_recorded_at,
         }
     return aggregated
-
-
-async def _get_ranking_aggregate_version(
-    user: User,
-    db: AsyncSession,
-) -> tuple[str | None, str | None]:
-    """Return `(max_synced_at, max_calculated_at)` across ranking tables for cache keys."""
-    synced_row = await db.execute(
-        select(func.max(UserScore.synced_at)).where(UserScore.user_id == user.id)
-    )
-    max_synced_at = synced_row.scalar_one_or_none()
-
-    calculated_row = await db.execute(
-        text("""
-            SELECT MAX(calculated_at)
-            FROM user_rankings
-            WHERE user_id = :user_id
-        """),
-        {"user_id": str(user.id)},
-    )
-    max_calculated_at = calculated_row.scalar_one_or_none()
-
-    return (
-        max_synced_at.isoformat() if max_synced_at else None,
-        max_calculated_at.isoformat() if max_calculated_at else None,
-    )
 
 
 @router.get("/summary")
@@ -889,6 +917,7 @@ async def _get_day_stats(
 
 
 @router.get("/heatmap")
+@timed_endpoint("api.analysis.heatmap")
 async def get_activity_heatmap(
     year: int = Query(default=0, description="Year (0 = current year)"),
     client_type: str | None = Query(None, description="Filter by client: lr2, beatoraja"),
@@ -980,6 +1009,7 @@ async def get_activity_heatmap(
 
 
 @router.get("/activity")
+@timed_endpoint("api.analysis.activity")
 async def get_activity_bar(
     days: int | None = Query(default=None, ge=7, le=365, description="Number of recent days"),
     from_: date_cls | None = Query(None, alias="from", description="Inclusive start date"),
@@ -1058,7 +1088,53 @@ async def get_activity_bar(
     }
 
 
+async def _read_status_snapshot(
+    user_id: uuid.UUID, from_date: date_cls, to_date: date_cls, db: AsyncSession,
+) -> tuple[Any, list[dict[str, Any]]]:
+    """Read generation state and stored daily rows in ONE statement.
+
+    A single statement sees one snapshot even under READ COMMITTED, so the
+    returned publication identity always matches the rows, including while a
+    publication commits concurrently, without a second connection or round trip.
+    """
+    result = await db.execute(
+        select(
+            UserRankingRecalcState.requested_version,
+            UserRankingRecalcState.applied_version,
+            UserRankingRecalcState.published_version,
+            UserRankingRecalcState.legacy,
+            UserRatingUpdateDaily.effective_date,
+            UserRatingUpdateDaily.update_count,
+        )
+        .select_from(UserRankingRecalcState)
+        .outerjoin(
+            UserRatingUpdateDaily,
+            and_(
+                UserRatingUpdateDaily.user_id == UserRankingRecalcState.user_id,
+                UserRatingUpdateDaily.effective_date >= from_date,
+                UserRatingUpdateDaily.effective_date <= to_date,
+            ),
+        )
+        .where(UserRankingRecalcState.user_id == user_id)
+        .order_by(UserRatingUpdateDaily.effective_date.asc())
+    )
+    rows = result.all()
+    if not rows:
+        return None, []
+    first = rows[0]
+    state = SimpleNamespace(
+        requested_version=first.requested_version, applied_version=first.applied_version,
+        published_version=first.published_version, legacy=first.legacy,
+    )
+    return state, [
+        {"date": row.effective_date.isoformat(), "count": int(row.update_count)}
+        for row in rows
+        if row.effective_date is not None
+    ]
+
+
 @router.get("/rating-update-status")
+@timed_endpoint("api.analysis.rating_update_status")
 async def get_rating_update_status(
     from_: date_cls = Query(..., alias="from", description="Inclusive start date"),
     to: date_cls = Query(..., description="Inclusive end date"),
@@ -1079,15 +1155,24 @@ async def get_rating_update_status(
     table_ids = [table.table_id for table in ranking_cfg.tables]
     if not table_ids:
         return {"pending": False, "data": []}
-    use_derived = await has_fresh_user_rating_derived_data(target_user.id, table_ids, db)
-    if not use_derived:
-        return {"pending": True, "data": []}
+    state, rows = await _read_status_snapshot(target_user.id, from_, to, db)
+    if state is None:
+        from app.routers.sync import _schedule_ranking_recalculation
+        from app.services.recalc_generation import request_if_missing
 
-    rows = await fetch_user_rating_update_daily(target_user.id, from_, to, db)
-    return {"pending": False, "data": rows}
+        dispatch = await request_if_missing(db, target_user.id)
+        await db.commit()
+        if dispatch:
+            _schedule_ranking_recalculation(target_user.id)
+        state, rows = await _read_status_snapshot(target_user.id, from_, to, db)
+    pending = state is None or (not state.legacy and state.requested_version > state.applied_version)
+    return {"pending": pending, "data": rows,
+            "generation_identity": state.requested_version if state else None,
+            "published_version": state.published_version if state else None}
 
 
 @router.get("/rating-updates")
+@timed_endpoint("api.analysis.rating_updates")
 async def get_rating_updates(
     table_slug: str = Query(..., description="Ranking-enabled table slug"),
     year: int | None = Query(None, description="Whole-year heatmap mode"),
@@ -1113,83 +1198,62 @@ async def get_rating_updates(
     if table_cfg is None:
         raise HTTPException(status_code=404, detail=f"Table '{table_slug}' not found")
 
-    max_synced_at, calculated_at = await get_user_ranking_version(target_user.id, table_cfg.table_id, db)
-    excluded_dates = _rating_update_excluded_dates(target_user)
-    excluded_dates_key = tuple(sorted(day.isoformat() for day in excluded_dates))
-    cache_key = (
-        str(target_user.id),
-        table_slug,
-        year,
-        days,
-        date,
-        from_date,
-        to_date,
-        excluded_dates_key,
-        max_synced_at,
-        calculated_at,
+    from app.models.ranking import UserRanking, UserRatingDerivedState
+    from app.routers.rankings import (
+        _history_build_compatible,
+        _published_history_status,
     )
-    cached = _RATING_UPDATES_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+    from app.services.rating_derived_data import _ranking_config_fingerprint
+    from app.services.recalc_generation import live_read_snapshot
 
-    use_derived = await has_fresh_user_table_rating_derived_data(target_user.id, table_cfg.table_id, db)
-    if use_derived:
-        stored_rows = await fetch_user_table_rating_update_daily(
-            target_user.id,
-            table_cfg.table_id,
-            from_date,
-            to_date,
-            db,
-        )
-        payload = {
-            "dates": stored_rows,
-            "date": date.isoformat() if date else None,
-            "count": None,
-            "entries": [],
-            "top_n": table_cfg.top_n,
-        }
+    target_id = target_user.id
+    await _published_history_status(target_id, table_cfg.table_id, config, db)
+    async with live_read_snapshot(db, target_id, table_cfg.table_id) as (snapshot, state, user, table):
+        generation = state.requested_version if state else None
+        revision = table.rating_content_revision if table else None
+        excluded_dates = _rating_update_excluded_dates(user)
+        ranking = await snapshot.get(UserRanking, (target_id, table_cfg.table_id))
+        calculated_at = ranking.calculated_at.isoformat() if ranking and ranking.calculated_at else None
+        fingerprint = _ranking_config_fingerprint(config)
         if date is not None:
-            payload["count"] = next((row["count"] for row in stored_rows if row["date"] == date.isoformat()), 0)
-            table_row = await db.execute(
-                select(DifficultyTable.symbol).where(DifficultyTable.id == table_cfg.table_id)
+            cache_key = (str(target_id), table_slug, date, generation, revision, state.published_version if state else None, fingerprint,
+                         tuple(sorted(day.isoformat() for day in excluded_dates)))
+            cached = _RATING_UPDATES_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+            payload = await compute_rating_updates(
+                user_id=target_id, table_cfg=table_cfg, db=snapshot,
+                table_symbol=table.symbol if table and table.symbol else "",
+                target_date=date, excluded_dates=excluded_dates,
             )
-            table_symbol = table_row.scalar_one_or_none() or ""
-            detail_payload = await compute_rating_updates(
-                user_id=target_user.id,
-                table_cfg=table_cfg,
-                db=db,
-                table_symbol=table_symbol,
-                target_date=date,
-                excluded_dates=excluded_dates,
+            response = {"table_slug": table_slug, "calculated_at": calculated_at,
+                        "generation_identity": generation, "content_identity": revision, **payload}
+        else:
+            compatible = await _history_build_compatible(target_id, table_cfg.table_id, config, state, snapshot)
+            pending = state is None or not compatible or (
+                not state.legacy and state.requested_version > state.applied_version
             )
-            payload["entries"] = detail_payload["entries"]
-    else:
-        table_row = await db.execute(
-            select(DifficultyTable.symbol).where(DifficultyTable.id == table_cfg.table_id)
-        )
-        table_symbol = table_row.scalar_one_or_none() or ""
-        payload = await compute_rating_updates(
-            user_id=target_user.id,
-            table_cfg=table_cfg,
-            db=db,
-            table_symbol=table_symbol,
-            year=year,
-            days=days,
-            target_date=date,
-            from_date=from_date,
-            to_date=to_date,
-            excluded_dates=excluded_dates,
-        )
-    response = {
-        "table_slug": table_slug,
-        "calculated_at": calculated_at,
-        **payload,
-    }
-    _RATING_UPDATES_CACHE[cache_key] = response
-    return response
+            derived = await snapshot.get(UserRatingDerivedState, (target_id, table_cfg.table_id))
+            publication = state.published_version if state else None
+            cache_key = (str(target_id), table_slug, from_date, to_date, publication, pending,
+                         compatible, derived.config_fingerprint if derived else None)
+            cached = _RATING_UPDATES_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+            rows = await fetch_user_table_rating_update_daily(
+                target_id, table_cfg.table_id, from_date, to_date, snapshot,
+            ) if compatible else []
+            response = {"table_slug": table_slug, "calculated_at": calculated_at,
+                        "dates": rows, "date": None, "count": None, "entries": [],
+                        "top_n": table_cfg.top_n, "pending": pending,
+                        "generation_identity": state.applied_version if state else None,
+                        "published_version": publication}
+        _RATING_UPDATES_CACHE[cache_key] = response
+        return response
 
 
 @router.get("/rating-updates/aggregated")
+@timed_endpoint("api.analysis.rating_updates_aggregated")
 async def get_rating_updates_aggregated(
     year: int | None = Query(None, description="Whole-year heatmap mode"),
     days: int | None = Query(None, ge=1, le=365, description="Recent N days mode"),
@@ -1210,57 +1274,15 @@ async def get_rating_updates_aggregated(
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail="Ranking config not initialised") from exc
 
-    max_synced_at, max_calculated_at = await _get_ranking_aggregate_version(target_user, db)
-    excluded_dates = _rating_update_excluded_dates(target_user)
-    excluded_dates_key = tuple(sorted(day.isoformat() for day in excluded_dates))
-    cache_key = (
-        str(target_user.id),
-        year,
-        days,
-        date,
-        from_date,
-        to_date,
-        excluded_dates_key,
-        max_synced_at,
-        max_calculated_at,
+    target_id = target_user.id
+    await _published_aggregate_status(target_id, config.tables, db)
+    return await _read_published_aggregate(
+        target_id, config.tables, config, from_date, to_date, date, db,
     )
-    cached = _RATING_UPDATES_AGG_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    use_derived = await has_fresh_user_rating_derived_data(
-        target_user.id,
-        [table.table_id for table in config.tables],
-        db,
-    )
-    if use_derived:
-        if date is not None:
-            response = {
-                "date": date.isoformat(),
-                "count": await fetch_user_rating_update_count_for_date(target_user.id, date, db),
-                "tables": await fetch_user_rating_update_tables_for_date(target_user.id, date, config.tables, db),
-            }
-        else:
-            response = {
-                "dates": await fetch_user_rating_update_daily(target_user.id, from_date, to_date, db),
-            }
-    else:
-        response = await compute_rating_updates_aggregated(
-            user_id=target_user.id,
-            ranking_tables=config.tables,
-            db=db,
-            year=year,
-            days=days,
-            target_date=date,
-            from_date=from_date,
-            to_date=to_date,
-            excluded_dates=excluded_dates,
-        )
-    _RATING_UPDATES_AGG_CACHE[cache_key] = response
-    return response
 
 
 @router.get("/rating-breakdown")
+@timed_endpoint("api.analysis.rating_breakdown")
 async def get_rating_breakdown(
     table_slug: str = Query(..., description="Ranking-enabled table slug"),
     date: str = Query(..., description="YYYY-MM-DD detail mode"),
@@ -1280,40 +1302,39 @@ async def get_rating_breakdown(
     if table_cfg is None:
         raise HTTPException(status_code=404, detail=f"Table '{table_slug}' not found")
 
-    table_row = await db.execute(
-        select(DifficultyTable.symbol).where(DifficultyTable.id == table_cfg.table_id)
-    )
-    table_symbol = table_row.scalar_one_or_none() or ""
+    from app.services.rating_derived_data import _ranking_config_fingerprint
+    from app.services.recalc_generation import live_read_snapshot
 
-    max_synced_at, calculated_at = await get_user_ranking_version(target_user.id, table_cfg.table_id, db)
-    excluded_dates = _rating_update_excluded_dates(target_user)
-    excluded_dates_key = tuple(sorted(day.isoformat() for day in excluded_dates))
-    cache_key = (
-        str(target_user.id),
-        table_slug,
-        date,
-        excluded_dates_key,
-        max_synced_at,
-        calculated_at,
-    )
-    cached = _RATING_BREAKDOWN_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    response = await compute_rating_breakdown(
-        user_id=target_user.id,
-        table_cfg=table_cfg,
-        db=db,
-        table_symbol=table_symbol,
-        exp_level_step=config.exp_level_step,
-        target_date=date_cls.fromisoformat(date),
-        excluded_dates=excluded_dates,
-    )
-    _RATING_BREAKDOWN_CACHE[cache_key] = response
-    return response
+    target_id = target_user.id
+    async with live_read_snapshot(db, target_id, table_cfg.table_id) as (snapshot, state, user, table):
+        generation = state.requested_version if state else None
+        revision = table.rating_content_revision if table else None
+        excluded_dates = _rating_update_excluded_dates(user)
+        cache_key = (
+            str(target_id), table_slug, date,
+            tuple(sorted(day.isoformat() for day in excluded_dates)),
+            generation, revision, _ranking_config_fingerprint(config),
+        )
+        cached = _RATING_BREAKDOWN_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        response = await compute_rating_breakdown(
+            user_id=target_id,
+            table_cfg=table_cfg,
+            db=snapshot,
+            table_symbol=table.symbol if table and table.symbol else "",
+            exp_level_step=config.exp_level_step,
+            target_date=date_cls.fromisoformat(date),
+            excluded_dates=excluded_dates,
+        )
+        response["generation_identity"] = generation
+        response["content_identity"] = revision
+        _RATING_BREAKDOWN_CACHE[cache_key] = response
+        return response
 
 
 @router.get("/recent-updates")
+@timed_endpoint("api.analysis.recent_updates")
 async def get_recent_updates(
     limit: int = Query(default=20, ge=1, le=100),
     client_type: str | None = Query(None, description="Filter by client: lr2, beatoraja"),
@@ -1563,34 +1584,17 @@ async def get_recent_updates(
             ranking_cfg = get_ranking_config()
         except RuntimeError:
             ranking_cfg = None
+        rating_updates_pending = False
         if ranking_cfg is not None:
-            use_derived = await has_fresh_user_rating_derived_data(
-                target_user.id,
-                [table.table_id for table in ranking_cfg.tables],
-                db,
+            target_id = target_user.id
+            await _published_aggregate_status(target_id, ranking_cfg.tables, db)
+            rating_summary = await _read_published_aggregate(
+                target_id, ranking_cfg.tables, ranking_cfg, target_date_obj, target_date_obj, target_date_obj, db,
             )
-            if use_derived:
-                day_summary_out["rating_updates"] = await fetch_user_rating_update_count_for_date(
-                    target_user.id,
-                    target_date_obj,
-                    db,
-                )
-                rating_update_tables_out = await fetch_user_rating_update_tables_for_date(
-                    target_user.id,
-                    target_date_obj,
-                    ranking_cfg.tables,
-                    db,
-                )
-            else:
-                aggregated_rating_payload = await compute_rating_updates_aggregated(
-                    user_id=target_user.id,
-                    ranking_tables=ranking_cfg.tables,
-                    db=db,
-                    target_date=target_date_obj,
-                    excluded_dates=_rating_update_excluded_dates(target_user),
-                )
-                day_summary_out["rating_updates"] = aggregated_rating_payload.get("count") or 0
-                rating_update_tables_out = aggregated_rating_payload.get("tables") or []
+            rating_updates_pending = rating_summary["pending"]
+            day_summary_out["rating_updates"] = rating_summary["count"]
+            rating_update_tables_out = rating_summary["tables"]
+        day_summary_out["rating_updates_pending"] = rating_updates_pending
 
     return {
         "updates": [

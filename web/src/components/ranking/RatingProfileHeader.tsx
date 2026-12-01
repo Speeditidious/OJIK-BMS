@@ -47,7 +47,7 @@ export function RatingProfileHeader({
     <div className="flex flex-col gap-0.5 text-label text-muted-foreground">
       {data.last_synced_at && <span>{t("ranking.profileHeader.syncedAt", { time: timeAgo(data.last_synced_at, t) })}</span>}
       {data.calculated_at && <span>{t("ranking.profileHeader.calculatedAt", { time: timeAgo(data.calculated_at, t) })}</span>}
-      {data.last_synced_at && data.calculated_at && new Date(data.last_synced_at) > new Date(data.calculated_at) && (
+      {(data.pending || (data.last_synced_at && data.calculated_at && new Date(data.last_synced_at) > new Date(data.calculated_at))) && (
         <span className="text-warning">{t("ranking.profileHeader.pending")}</span>
       )}
     </div>

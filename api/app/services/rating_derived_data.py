@@ -174,6 +174,9 @@ async def _build_user_table_rating_derived_rows(
     table_cfg: TableRankingConfig,
     db: AsyncSession,
     excluded_dates: set[date],
+    *,
+    start_date: date | None = None,
+    previous_checkpoint: tuple[float, float] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[date, set[tuple[str | None, str | None]]]]:
     """Build sparse checkpoints and daily update counts for one ranking table."""
     targets, history_rows = await _query_table_score_history(
@@ -196,8 +199,7 @@ async def _build_user_table_rating_derived_rows(
     best_scores = {}
     current_values: dict[tuple[str | None, str | None], float] = {}
     current_exp = 0.0
-    previous_exp = 0.0
-    previous_rating = 0.0
+    previous_exp, previous_rating = previous_checkpoint or (0.0, 0.0)
     checkpoints: list[dict[str, Any]] = []
     daily_rows: list[dict[str, Any]] = []
     updated_keys_by_date: dict[date, set[tuple[str | None, str | None]]] = {}
@@ -211,6 +213,19 @@ async def _build_user_table_rating_derived_rows(
             continue
 
         effective_date = effective_ts.date()
+        if start_date is not None and effective_date < start_date:
+            canonical_key = _canonical_key(
+                row["fumen_sha256"], row["fumen_md5"], sha256_to_md5, md5_to_sha256,
+            )
+            previous_value = current_values.get(canonical_key, 0.0)
+            canonical, changed = _apply_history_row(
+                row, targets_by_key, sha256_to_md5, md5_to_sha256,
+                best_scores, current_values, table_cfg,
+            )
+            if changed and canonical is not None:
+                current_exp += current_values.get(canonical, 0.0) - previous_value
+            row_index += 1
+            continue
         previous_values_snapshot = dict(current_values)
         native_updated_keys: set[tuple[str | None, str | None]] = set()
         imported_updated_keys: set[tuple[str | None, str | None]] = set()
@@ -334,11 +349,24 @@ async def rebuild_user_rating_derived_data(
     aggregated_sets: dict[date, set[tuple[str | None, str | None]]] = defaultdict(set)
 
     for table_cfg in target_tables:
+        previous_checkpoint = None
+        if requested_partial and start_date is not None:
+            previous = await db.scalar(
+                select(UserTableRatingCheckpoint).where(
+                    UserTableRatingCheckpoint.user_id == user_id,
+                    UserTableRatingCheckpoint.table_id == table_cfg.table_id,
+                    UserTableRatingCheckpoint.effective_date < start_date,
+                ).order_by(UserTableRatingCheckpoint.effective_date.desc()).limit(1)
+            )
+            if previous is not None:
+                previous_checkpoint = (float(previous.exp), float(previous.rating))
         table_checkpoints, table_daily, updated_keys_by_date = await _build_user_table_rating_derived_rows(
             user_id=user_id,
             table_cfg=table_cfg,
             db=db,
             excluded_dates=excluded_dates,
+            start_date=start_date if requested_partial else None,
+            previous_checkpoint=previous_checkpoint,
         )
         if requested_partial and start_date is not None:
             table_checkpoints = [

@@ -1,4 +1,5 @@
 """Client identities shared by synchronization, scoring and dashboard queries."""
+import functools
 from datetime import UTC, datetime
 from typing import Any
 
@@ -139,8 +140,13 @@ def score_event_sort_key(recorded_at: datetime | None, synced_at: datetime | Non
     return timestamp, score_event_order(options)
 
 
+@functools.lru_cache(maxsize=8)
 def score_eligibility_sql(alias: str = "us") -> str:
-    """Render ``eligible_score`` for existing PostgreSQL text queries."""
+    """Render ``eligible_score`` for existing PostgreSQL text queries.
+
+    Pure function of the alias; cached because compiling it costs milliseconds
+    and recalculation renders it once per dan course.
+    """
     columns = table(alias, column("client_type"), column("options", postgresql.JSONB))
     model = columns.c
     return str(eligible_score(model).compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))

@@ -990,12 +990,21 @@ def _canonical_key(
     return (None, None)
 
 
+def _heap_tiebreak(key: tuple[str | None, str | None]) -> tuple[tuple[int, str], ...]:
+    """Order equal-valued heap keys like plain tuples, with ``None`` before text.
+
+    Comparisons between two text parts, or between equal ``None`` parts, keep
+    their previous outcome; ``None`` versus text used to raise ``TypeError``.
+    """
+    return tuple((0, "") if part is None else (1, part) for part in key)
+
+
 def _promote_top_n(
     key: tuple[str | None, str | None],
     value: float,
     top_n: int,
     top_set: set[tuple[str | None, str | None]],
-    top_heap: list[tuple[float, tuple[str | None, str | None]]],
+    top_heap: list[tuple[float, tuple[tuple[int, str], ...], tuple[str | None, str | None]]],
     current_values: dict[tuple[str | None, str | None], float],
 ) -> None:
     """Maintain the current top-N membership using a lazy min-heap."""
@@ -1004,7 +1013,7 @@ def _promote_top_n(
 
     def pop_invalid() -> tuple[float, tuple[str | None, str | None]] | None:
         while top_heap:
-            heap_value, heap_key = top_heap[0]
+            heap_value, _tiebreak, heap_key = top_heap[0]
             current_value = current_values.get(heap_key, 0.0)
             if heap_key not in top_set or abs(heap_value - current_value) > 1e-9:
                 heapq.heappop(top_heap)
@@ -1012,22 +1021,23 @@ def _promote_top_n(
             return (heap_value, heap_key)
         return None
 
+    entry = (value, _heap_tiebreak(key), key)
     if key in top_set:
-        heapq.heappush(top_heap, (value, key))
+        heapq.heappush(top_heap, entry)
         return
 
     if len(top_set) < top_n:
         top_set.add(key)
-        heapq.heappush(top_heap, (value, key))
+        heapq.heappush(top_heap, entry)
         return
 
     smallest = pop_invalid()
     if smallest is None or value > smallest[0]:
         if smallest is not None:
-            _popped_value, popped_key = heapq.heappop(top_heap)
+            _popped_value, _popped_tiebreak, popped_key = heapq.heappop(top_heap)
             top_set.discard(popped_key)
         top_set.add(key)
-        heapq.heappush(top_heap, (value, key))
+        heapq.heappush(top_heap, entry)
 
 
 def _build_rating_update_detail_entry(
@@ -1303,7 +1313,7 @@ async def _compute_rating_update_sweep(
     best_scores: dict[tuple[str | None, str | None], BestScore] = {}
     current_values: dict[tuple[str | None, str | None], float] = {}
     top_set: set[tuple[str | None, str | None]] = set()
-    top_heap: list[tuple[float, tuple[str | None, str | None]]] = []
+    top_heap: list[tuple[float, tuple[tuple[int, str], ...], tuple[str | None, str | None]]] = []
     counts_by_date: dict[str, int] = {}
     updated_keys_by_date: dict[str, set[tuple[str | None, str | None]]] = {}
     detail_entries: list[dict[str, Any]] = []
