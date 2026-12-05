@@ -2,7 +2,6 @@
 from datetime import UTC, datetime
 from typing import Any
 
-
 BMZ_SCORE_CLIENT_TYPES = frozenset({"bmz_beatoraja", "bmz_lr2oraja", "bmz_lr2oraja_dx"})
 SCORE_CLIENT_TYPES = frozenset({"lr2", "beatoraja"}) | BMZ_SCORE_CLIENT_TYPES
 STATS_CLIENT_TYPES = frozenset({"lr2", "beatoraja", "bmz"})

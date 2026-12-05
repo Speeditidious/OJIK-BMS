@@ -33,8 +33,8 @@ from app.services.fumen_user_scores import (
     TableFumenScore,
     UserTagRead,
     fetch_user_score_map,
-    score_matches_fumen,
     fetch_user_tag_map,
+    score_matches_fumen,
 )
 from app.services.level_display_preferences import (
     resolve_non_regular_hidden_levels,

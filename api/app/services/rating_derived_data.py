@@ -30,7 +30,6 @@ from app.services.ranking_calculator import (
 from app.services.ranking_config import (
     RankingConfig,
     TableRankingConfig,
-    get_ranking_config,
 )
 from app.services.ranking_dashboard import (
     _apply_history_row,

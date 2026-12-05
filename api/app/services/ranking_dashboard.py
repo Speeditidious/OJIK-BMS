@@ -427,7 +427,7 @@ async def _query_per_client_bests(
     canonical fumen key.
     """
     result = await db.execute(
-        text(f"""
+        text("""
             WITH target_fumens AS (
                 SELECT f.fumen_id, f.sha256, f.md5
                 FROM fumen_table_entries fte
@@ -908,7 +908,7 @@ async def _query_table_score_history(
     else:
         target_fumens = await query_target_fumen_details(table_cfg.table_id, db)
     result = await db.execute(
-        text(f"""
+        text("""
             SELECT
                 us.id AS score_id,
                 us.fumen_id,

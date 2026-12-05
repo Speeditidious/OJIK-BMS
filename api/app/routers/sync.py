@@ -29,9 +29,9 @@ from app.services.score_row_detail import match_course_from_hash
 from app.utils.client_types import (
     SCORE_CLIENT_TYPES,
     STATS_CLIENT_TYPES,
+    effective_score_time,
     is_bmz,
     judgment_family,
-    effective_score_time,
 )
 from app.utils.score_rank import rank_from_exscore, rate_from_exscore
 from app.utils.timing import StepTimer, log_timing

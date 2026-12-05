@@ -398,7 +398,7 @@ async def compute_ranking_history_for_user(
 
     # 2. Load all user scores for this table, ordered by effective_date
     result = await db.execute(
-        text(f"""
+        text("""
             SELECT
                 us.id AS score_id,
                 us.fumen_id,
@@ -667,7 +667,7 @@ async def load_dan_clearance_inputs(user_id: uuid.UUID, db: AsyncSession) -> Dan
     for course in (await db.execute(select(Course).where(Course.is_active.is_(True)))).scalars():
         courses[(course.source_table_id, course.name)].append(course)
     result = await db.execute(
-        text(f"""
+        text("""
             SELECT fumen_hash_others, clear_type
             FROM user_scores us
             WHERE user_id = :user_id
@@ -1014,7 +1014,7 @@ async def batch_check_dan_clearance(
         return {uid: None for uid in user_ids}
 
     result = await db.execute(
-        text(f"""
+        text("""
             SELECT user_id, client_type, fumen_hash_others, MAX(clear_type) AS best_clear
             FROM user_scores us
             WHERE user_id = ANY(:user_ids)
