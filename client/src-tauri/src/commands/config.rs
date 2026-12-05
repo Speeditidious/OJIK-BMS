@@ -39,10 +39,6 @@ pub fn save_config(app: AppHandle, config: ClientConfig) -> Result<ClientConfig,
 
 fn merge_ui_config(mut incoming: ClientConfig, current: &ClientConfig) -> ClientConfig {
     incoming.bmz_player_uuid = current.bmz_player_uuid.clone();
-    incoming.bmz_last_history_id = current.bmz_last_history_id;
-    incoming.bmz_last_course_id = current.bmz_last_course_id;
-    incoming.bmz_last_synced_at = current.bmz_last_synced_at.clone();
-    incoming.bmz_checkpoint_scope = current.bmz_checkpoint_scope.clone();
     incoming.last_synced_at = current.last_synced_at.clone();
     incoming
 }
@@ -143,25 +139,16 @@ mod tests {
     fn stale_ui_save_preserves_latest_backend_sync_checkpoints() {
         let current = ClientConfig {
             bmz_player_uuid: Some("new-profile".to_string()),
-            bmz_last_history_id: Some(30),
-            bmz_last_course_id: Some(4),
-            bmz_last_synced_at: Some("2026-11-23T01:00:00Z".to_string()),
-            bmz_checkpoint_scope: Some("scope-of-account".to_string()),
             last_synced_at: Some("2026-11-23T01:00:00Z".to_string()),
             ..Default::default()
         };
         let stale = ClientConfig {
             language: "en".to_string(),
-            bmz_last_history_id: Some(5),
             ..Default::default()
         };
         let merged = merge_ui_config(stale, &current);
         assert_eq!(merged.language, "en");
         assert_eq!(merged.bmz_player_uuid, current.bmz_player_uuid);
-        assert_eq!(merged.bmz_last_history_id, Some(30));
-        assert_eq!(merged.bmz_last_course_id, Some(4));
-        assert_eq!(merged.bmz_last_synced_at, current.bmz_last_synced_at);
         assert_eq!(merged.last_synced_at, current.last_synced_at);
-        assert_eq!(merged.bmz_checkpoint_scope, current.bmz_checkpoint_scope);
     }
 }

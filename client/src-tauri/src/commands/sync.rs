@@ -101,6 +101,32 @@ impl SyncText {
         }
     }
 
+    fn bmz_columns(&self, columns: &[String], required: bool) -> String {
+        let names = columns
+            .iter()
+            .map(|column| format!("'{column}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ko = if columns.len() == 1 {
+            "항목이"
+        } else {
+            "항목들이"
+        };
+        let en = if columns.len() == 1 {
+            "field"
+        } else {
+            "fields"
+        };
+        match (self.language, required) {
+            (SyncLanguage::Ko, true) => format!("BMZ 구동기의 DB에 {names} {ko} 없습니다. BMZ 구동기가 최신 버전이 아니어서 생긴 문제인 것으로 보이니, BMZ 구동기를 업데이트 한 후에 다시 시도해주세요. 그래도 오류가 지속된다면 홈페이지의 이슈 페이지에 제보해주세요."),
+            (SyncLanguage::Ko, false) => format!("BMZ 구동기의 DB에 {names} {ko} 없습니다. BMZ 구동기가 최신버전이 아니어서 그런 것으로 보이니, 더 정확한 집계를 위해 BMZ 구동기를 업데이트 해주세요. 업데이트 후에도 이 문구가 보인다면 이슈 페이지에 제보해주세요."),
+            (SyncLanguage::En, true) => format!("The BMZ database is missing the {names} {en}. This is likely because BMZ is not up to date. Please update BMZ and try again. If the error persists, please report it on the Issues page of the website."),
+            (SyncLanguage::En, false) => format!("The BMZ database is missing the {names} {en}. This is likely because BMZ is not up to date. Please update BMZ for more accurate statistics. If you still see this message after updating, please report it on the Issues page."),
+            (SyncLanguage::Ja, true) => format!("BMZのDBに{names}の項目がありません。BMZが最新バージョンではないことが原因と思われますので、BMZを更新してから再度お試しください。それでもエラーが続く場合は、ホームページのIssueページにご報告ください。"),
+            (SyncLanguage::Ja, false) => format!("BMZのDBに{names}の項目がありません。BMZが最新バージョンではないためと思われますので、より正確な集計のためにBMZを更新してください。更新後もこのメッセージが表示される場合は、Issueページにご報告ください。"),
+        }
+    }
+
     fn bmz_processing(&self) -> &'static str {
         match self.language {
             SyncLanguage::Ko => "BMZ score.db 플레이 기록과 통계 처리 중",
@@ -746,6 +772,8 @@ pub struct SyncRequest {
     pub client_filter: String,
     pub full_sync: bool,
     #[serde(default)]
+    pub force_upload: bool,
+    #[serde(default)]
     pub bmz_confirm_profile_change: bool,
 }
 
@@ -859,8 +887,9 @@ pub fn start_sync(
             .as_deref()
             .filter(|path| Path::new(path).is_file())
         {
-            let identity = bmz::player_uuid(path).map_err(|error| error.to_string())?;
-            confirm_bmz_profile(&cfg, &identity, request.bmz_confirm_profile_change)?;
+            if let Ok(identity) = bmz::player_uuid(path) {
+                confirm_bmz_profile(&cfg, &identity, request.bmz_confirm_profile_change)?;
+            }
         }
     }
     let sync_run_id = Uuid::new_v4().to_string();
@@ -1024,28 +1053,14 @@ async fn negotiate<T: SyncTransport>(
     (lookup, user)
 }
 
-/// Whether the BMZ branch sends its whole history instead of the increment.
-fn bmz_upload_everything(
-    full_sync: bool,
-    bmz_ignore_cache: bool,
-    profile_changed: bool,
-    has_checkpoint: bool,
-    checkpoint_in_scope: bool,
-) -> bool {
-    upload_cache::upload_all(full_sync, bmz_ignore_cache)
-        || profile_changed
-        || !has_checkpoint
-        || !checkpoint_in_scope
-}
-
 /// Per-run upload fingerprint state. Chart filtering is active only when the
 /// server enables protocol 1, the account is known and the local store is
-/// usable. The store also tracks the BMZ replay version whenever the server
-/// version is known, independent of the chart filtering switch.
+/// usable. Versions and prior approvals are maintained even during a bypass.
 struct FingerprintSession {
     lookup: CapabilityLookup,
     server_user_id: Option<String>,
     cache: Option<(UploadCache, upload_cache::StoreGuard)>,
+    blocked: bool,
 }
 
 impl FingerprintSession {
@@ -1068,18 +1083,30 @@ impl FingerprintSession {
         server_user_id: Option<String>,
         acquire: impl FnOnce() -> Option<upload_cache::StoreGuard>,
     ) -> Self {
-        let known = matches!(lookup, CapabilityLookup::Known(_));
-        let cache = (known && server_user_id.is_some())
-            .then(acquire)
-            .flatten()
-            .and_then(|guard| {
-                let cache = UploadCache::open(&upload_cache::store_path(&store_dir?)).ok()?;
-                Some((cache, guard))
-            });
+        let mut blocked = false;
+        let cache = store_dir.and_then(|directory| {
+            let path = upload_cache::store_path(&directory);
+            let existed = !matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+            let Some(guard) = acquire() else {
+                blocked = true;
+                return None;
+            };
+            match UploadCache::open(&path) {
+                Ok(cache) => {
+                    blocked = server_user_id.is_none() && existed;
+                    Some((cache, guard))
+                }
+                Err(_) => {
+                    blocked = existed || path.symlink_metadata().is_ok();
+                    None
+                }
+            }
+        });
         Self {
             lookup,
             server_user_id,
             cache,
+            blocked,
         }
     }
 
@@ -1093,6 +1120,8 @@ impl FingerprintSession {
     /// Chart fingerprint filtering and acknowledgments.
     fn active(&self) -> bool {
         self.cache.is_some()
+            && self.server_user_id.is_some()
+            && !self.blocked
             && self
                 .capability()
                 .is_some_and(SyncCapabilities::filtering_supported)
@@ -1126,21 +1155,6 @@ impl FingerprintSession {
         }
     }
 
-    /// Fail-safe direction: an unknown version or an unreadable stored version
-    /// sends the whole BMZ history; only an old server keeps legacy behaviour.
-    fn bmz_ignore_cache(&self, scope: &str) -> bool {
-        match (&self.lookup, &self.cache, self.version()) {
-            (CapabilityLookup::Legacy, _, _) => false,
-            (CapabilityLookup::Known(_), Some((cache, _)), Some(version)) => {
-                upload_cache::ignore_upload_cache(
-                    cache.stored_bmz_version(scope).ok().flatten().as_deref(),
-                    version,
-                )
-            }
-            _ => true,
-        }
-    }
-
     fn acknowledged(
         &self,
         scopes: &HashMap<String, ScopeState>,
@@ -1171,36 +1185,53 @@ impl FingerprintSession {
         }
     }
 
-    /// Touch every scanned fingerprint; on a fully successful run prune only the
-    /// completely scanned selected scopes and acknowledge forced/full versions.
+    fn prepare(&mut self, scopes: &HashMap<String, ScopeState>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.blocked,
+            "The upload cache is unavailable. Score uploads were stopped."
+        );
+        let version = self.version().map(str::to_owned);
+        if let (Some((cache, _)), Some(account)) = (&mut self.cache, &self.server_user_id) {
+            for (kind, scope) in scopes {
+                cache.prepare_scope(&scope.scope, kind, account, version.as_deref())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn revoke(
+        &mut self,
+        batch: &[ScoreItem],
+        scopes: &HashMap<String, ScopeState>,
+    ) -> anyhow::Result<()> {
+        if let Some((cache, _)) = &mut self.cache {
+            let keys = upload_cache::batch_keys(batch, scopes);
+            if cache.revoke(&keys).is_err() {
+                for scope in keys.iter().map(|(scope, _)| scope).collect::<HashSet<_>>() {
+                    cache.invalidate(scope)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn finish(
         &mut self,
         scanned: &HashMap<String, Vec<upload_cache::ItemHash>>,
         scopes: &HashMap<String, ScopeState>,
-        bmz: Option<(&str, bool)>,
         succeeded: bool,
     ) {
-        let version = self.version().map(str::to_string);
-        let filtering = self.active();
-        let Some((cache, _)) = self.cache.as_mut() else {
-            return;
-        };
-        if filtering {
-            let _ = cache.touch_seen(scanned);
-        }
         if !succeeded {
             return;
         }
-        if filtering {
+        if let Some((cache, _)) = &mut self.cache {
             for scope in scopes.values() {
-                let _ = cache.prune(&scope.scope);
-                if let (true, Some(version)) = (scope.upload_all, version.as_deref()) {
-                    let _ = cache.set_version(&scope.scope, version);
-                }
+                let _ = cache.prune(
+                    &scope.scope,
+                    scanned.get(&scope.scope).map_or(&[], Vec::as_slice),
+                );
             }
-        }
-        if let (Some((scope, true)), Some(version)) = (bmz, version.as_deref()) {
-            let _ = cache.set_bmz_version(scope, version);
+            let _ = cache.finish_scopes(scopes.values().map(|scope| scope.scope.as_str()));
         }
     }
 }
@@ -1230,6 +1261,7 @@ async fn upload_play_data<T: SyncTransport>(
     cancel_flag: &AtomicBool,
     mut on_batch: impl FnMut(usize, usize, &crate::domain::sync_api::SyncResponse),
 ) -> anyhow::Result<UploadTotals> {
+    fingerprint.prepare(scopes)?;
     let fingerprint_ack = fingerprint.active();
     // Every parsed client keeps its (possibly zero) result row, even when all
     // of its charts were suppressed locally and it has no player stats.
@@ -1261,18 +1293,10 @@ async fn upload_play_data<T: SyncTransport>(
         check_cancel(cancel_flag)?;
         let stats_batch = if idx == 0 {
             player_stats.to_vec()
-        } else if batch
-            .iter()
-            .any(|score| score.client_type.starts_with("bmz_"))
-        {
-            player_stats
-                .iter()
-                .filter(|stats| stats.client_type == "bmz")
-                .cloned()
-                .collect()
         } else {
             Vec::new()
         };
+        fingerprint.revoke(batch, scopes)?;
         let response = transport
             .sync_scores(
                 batch,
@@ -1316,14 +1340,16 @@ async fn finalize_empty_run<T: SyncTransport>(
     transport: &T,
     fingerprint: &mut FingerprintSession,
     scopes: &HashMap<String, ScopeState>,
-    bmz: Option<(&str, bool)>,
     run_ok: bool,
 ) -> anyhow::Result<()> {
     let response = finalize_without_data(transport).await?;
     if let Some(error) = response.errors.first() {
         return Err(anyhow::anyhow!("{error}"));
     }
-    fingerprint.finish(&HashMap::new(), scopes, bmz, run_ok);
+    if run_ok {
+        fingerprint.prepare(scopes)?;
+        fingerprint.finish(&HashMap::new(), scopes, true);
+    }
     Ok(())
 }
 
@@ -1341,16 +1367,7 @@ async fn run_sync(
     let include_bea = matches!(request.client_filter.as_str(), "all" | "beatoraja");
     let include_bmz = matches!(request.client_filter.as_str(), "all" | "bmz");
     // Plays during upload remain eligible for the next quick sync.
-    let bmz_read_at = now_rfc3339();
-    let mut bmz_checkpoint: Option<(String, i64, i64)> = None;
-    let inferred_library = cfg
-        .bmz_score_db_path
-        .as_deref()
-        .and_then(bmz::inferred_library_path);
-    let bmz_library = cfg
-        .bmz_library_db_path
-        .as_deref()
-        .or(inferred_library.as_deref());
+    let mut bmz_profile = None;
     let mut errors: Vec<SyncErrorEntry> = Vec::new();
 
     log(&app, &sync_run_id, "info", &text.checking_paths());
@@ -1389,12 +1406,12 @@ async fn run_sync(
     let bea_ok = include_bea && bea_score_db_ok;
 
     // Bounded optional negotiation. Failure/timeout = unknown version: upload
-    // caches (incl. the BMZ checkpoint) are bypassed, never metadata sync.
+    // caches are bypassed, independently of the metadata sync setting.
     let (lookup, server_user_id) = negotiate(&api, NEGOTIATION_CALL_DEADLINE).await;
     let mut fingerprint =
         FingerprintSession::open(app.path().app_data_dir().ok(), lookup, server_user_id);
     let mut scopes: HashMap<String, ScopeState> = HashMap::new();
-    if fingerprint.active() {
+    {
         for (source, enabled, path) in [
             ("lr2", lr2_ok, cfg.lr2_db_path.as_deref()),
             ("beatoraja", bea_ok, cfg.beatoraja_db_dir.as_deref()),
@@ -1416,13 +1433,15 @@ async fn run_sync(
                     source.to_string(),
                     ScopeState {
                         scope,
-                        upload_all: upload_cache::upload_all(request.full_sync, ignore),
+                        upload_all: upload_cache::upload_all(
+                            request.full_sync,
+                            ignore || request.force_upload,
+                        ),
                     },
                 );
             }
         }
     }
-    let mut bmz_scope: Option<(String, bool)> = None;
 
     log_recognition_summary(
         &app,
@@ -1469,6 +1488,18 @@ async fn run_sync(
 
     check_cancel(&cancel_flag)?;
 
+    let parsed_bmz = cfg
+        .bmz_score_db_path
+        .as_deref()
+        .filter(|_| include_bmz)
+        .map(|path| {
+            fingerprint
+                .capability()
+                .and_then(|capability| capability.server_now)
+                .ok_or_else(|| anyhow::anyhow!("A server update is required to sync BMZ."))
+                .and_then(|now| bmz::parse_scores(path, now))
+        });
+
     if upload_cache::metadata_sync_requested(request.full_sync) {
         errors.extend(
             run_full_detail_sync(
@@ -1478,7 +1509,7 @@ async fn run_sync(
                 &cfg,
                 include_lr2,
                 include_bea,
-                include_bmz,
+                parsed_bmz.as_ref().is_some_and(Result::is_ok),
                 text,
             )
             .await,
@@ -1612,6 +1643,16 @@ async fn run_sync(
                 stats.skipped_hash,
                 text,
             );
+            if stats.read_failed {
+                let message = text.parsing_error_message("Beatoraja scorelog.db");
+                log(&app, &sync_run_id, "warn", &message);
+                errors.push(SyncErrorEntry {
+                    client: Some("beatoraja".into()),
+                    message,
+                    detail: None,
+                    level: "warn".into(),
+                });
+            }
             all_scores.extend(scorelog);
 
             if let Some(stats) = beatoraja::parse_player_stats(path) {
@@ -1634,75 +1675,50 @@ async fn run_sync(
                 text.bmz_processing(),
             );
             log(&app, &sync_run_id, "info", text.bmz_processing());
-            let parsed = bmz::parse_scores(path, bmz_library)?;
-            confirm_bmz_profile(
-                &cfg,
-                &parsed.player_uuid,
-                request.bmz_confirm_profile_change,
-            )
-            .map_err(anyhow::Error::msg)?;
-            let profile_changed = cfg
-                .bmz_player_uuid
-                .as_deref()
-                .is_some_and(|old| old != parsed.player_uuid);
-            // A checkpoint earned under another account/server/source/profile
-            // (or an unverifiable one) cannot suppress any upload.
-            let scope = fingerprint.scope(&cfg.api_url, "bmz", path, Some(&parsed.player_uuid));
-            let checkpoint_in_scope = scope.is_some() && cfg.bmz_checkpoint_scope == scope;
-            // Without a verifiable account scope the checkpoint is unusable anyway.
-            let bmz_ignore = scope
-                .as_deref()
-                .is_none_or(|scope| fingerprint.bmz_ignore_cache(scope));
-            if bmz_ignore && !request.full_sync {
-                log(
-                    &app,
-                    &sync_run_id,
-                    "info",
-                    &text.forced_full_upload_notice("bmz"),
-                );
+            match parsed_bmz.expect("BMZ parse attempted for a configured path") {
+                Ok(parsed) => {
+                    confirm_bmz_profile(
+                        &cfg,
+                        &parsed.player_uuid,
+                        request.bmz_confirm_profile_change,
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                    if let Some(scope) =
+                        fingerprint.scope(&cfg.api_url, "bmz", path, Some(&parsed.player_uuid))
+                    {
+                        let upload_all = upload_cache::upload_all(
+                            request.full_sync,
+                            fingerprint.ignore_cache(&scope) || request.force_upload,
+                        );
+                        scopes.insert("bmz".to_owned(), ScopeState { scope, upload_all });
+                    }
+                    if !parsed.missing_optional.is_empty() {
+                        log(
+                            &app,
+                            &sync_run_id,
+                            "warn",
+                            &text.bmz_columns(&parsed.missing_optional, false),
+                        );
+                    }
+                    bmz_profile = Some(parsed.player_uuid);
+                    all_scores.extend(parsed.scores);
+                    all_scores.extend(parsed.courses);
+                    all_player_stats.push(parsed.stats);
+                }
+                Err(error) => {
+                    let message = error.downcast_ref::<bmz::MissingColumns>().map_or_else(
+                        || error.to_string(),
+                        |missing| text.bmz_columns(&missing.0, true),
+                    );
+                    log(&app, &sync_run_id, "error", &message);
+                    errors.push(SyncErrorEntry {
+                        client: Some("bmz".into()),
+                        message,
+                        detail: None,
+                        level: "error".into(),
+                    });
+                }
             }
-            let bmz_upload_all = upload_cache::upload_all(request.full_sync, bmz_ignore);
-            bmz_scope = scope.map(|scope| (scope, bmz_upload_all));
-            let scores = if bmz_upload_everything(
-                request.full_sync,
-                bmz_ignore,
-                profile_changed,
-                cfg.bmz_last_history_id.is_some(),
-                checkpoint_in_scope,
-            ) {
-                parsed
-                    .scores
-                    .iter()
-                    .chain(&parsed.courses)
-                    .cloned()
-                    .collect::<Vec<_>>()
-            } else {
-                let synced_at = cfg
-                    .bmz_last_synced_at
-                    .as_deref()
-                    .and_then(|v| {
-                        time::OffsetDateTime::parse(
-                            v,
-                            &time::format_description::well_known::Rfc3339,
-                        )
-                        .ok()
-                    })
-                    .map(|v| v.unix_timestamp())
-                    .unwrap_or(0);
-                parsed.incremental(
-                    cfg.bmz_last_history_id.unwrap_or(0),
-                    cfg.bmz_last_course_id.unwrap_or(0),
-                    synced_at,
-                )
-            };
-            let stats = bmz::parse_player_stats(path, bmz_library)?;
-            bmz_checkpoint = Some((
-                parsed.player_uuid,
-                parsed.last_history_id,
-                parsed.last_course_id,
-            ));
-            all_scores.extend(scores);
-            all_player_stats.push(stats);
         } else if request.client_filter == "bmz" {
             return Err(anyhow::anyhow!("BMZ score.db path is not configured"));
         }
@@ -1785,17 +1801,8 @@ async fn run_sync(
         log(&app, &sync_run_id, "warn", &text.no_data());
         // Still finalize durable server work of an earlier interrupted upload;
         // then settle the completely scanned, empty selected scopes.
-        let finalized = finalize_empty_run(
-            &api,
-            &mut fingerprint,
-            &scopes,
-            bmz_checkpoint
-                .as_ref()
-                .and(bmz_scope.as_ref())
-                .map(|(scope, upload_all)| (scope.as_str(), *upload_all)),
-            errors.is_empty(),
-        )
-        .await;
+        let finalized =
+            finalize_empty_run(&api, &mut fingerprint, &scopes, errors.is_empty()).await;
         if let Err(error) = finalized {
             if auth_domain::is_account_changed(&error) {
                 return Err(error);
@@ -1894,26 +1901,13 @@ async fn run_sync(
 
     check_cancel(&cancel_flag)?;
     let run_succeeded = server_errors.is_empty() && errors.is_empty();
-    fingerprint.finish(
-        &scanned,
-        &scopes,
-        bmz_checkpoint
-            .as_ref()
-            .and(bmz_scope.as_ref())
-            .map(|(scope, upload_all)| (scope.as_str(), *upload_all)),
-        run_succeeded,
-    );
+    fingerprint.finish(&scanned, &scopes, run_succeeded);
     if inserted > 0 || synced > 0 || !all_player_stats.is_empty() {
-        let checkpoint_scope = bmz_scope.as_ref().map(|(scope, _)| scope.clone());
         config::update(&app, |mut updated| {
             updated.last_synced_at = Some(now_rfc3339());
             if run_succeeded {
-                if let Some((uuid, history_id, course_id)) = bmz_checkpoint {
+                if let Some(uuid) = bmz_profile {
                     updated.bmz_player_uuid = Some(uuid);
-                    updated.bmz_last_history_id = Some(history_id);
-                    updated.bmz_last_course_id = Some(course_id);
-                    updated.bmz_last_synced_at = Some(bmz_read_at);
-                    updated.bmz_checkpoint_scope = checkpoint_scope;
                 }
             }
             updated
@@ -2112,7 +2106,10 @@ async fn run_full_detail_sync(
                 Ok(items) => bea_items.extend(items),
                 Err(error) => errors.push(SyncErrorEntry {
                     client: Some("bmz".to_string()),
-                    message: text.parsing_error_message("BMZ"),
+                    message: error.downcast_ref::<bmz::MissingColumns>().map_or_else(
+                        || text.parsing_error_message("BMZ"),
+                        |missing| text.bmz_columns(&missing.0, false),
+                    ),
                     detail: Some(error.to_string()),
                     level: "warn".to_string(),
                 }),
@@ -2657,7 +2654,6 @@ struct DedupGroup {
 /// order (HashMap iteration is randomized).
 ///
 /// Items without any fumen identifier pass through unchanged.
-/// BMZ play segments also pass through to keep their identities and baselines.
 /// Items with recorded_at=None use `sync_now_utc_date` as the date key, matching the
 /// synced_at UTC date the server will assign (project convention for LR2 rows).
 fn dedup_same_day_records(
@@ -2669,15 +2665,6 @@ fn dedup_same_day_records(
     let mut passthrough: Vec<ScoreItem> = Vec::new();
 
     for item in items {
-        if item.client_type.starts_with("bmz_")
-            && item
-                .options
-                .as_ref()
-                .is_some_and(|options| options["bmz_import_only"].is_boolean())
-        {
-            passthrough.push(item);
-            continue;
-        }
         let id = item
             .fumen_sha256
             .clone()
@@ -2724,18 +2711,13 @@ fn dedup_same_day_records(
     // "no improvement", which silently drops the bulk of scorelog history.
     // Items without recorded_at sort first (i64::MIN) — they hit the same-day
     // merge path on the server regardless of position.
-    out.sort_by_key(|item| {
-        (
-            recorded_at_unix_timestamp(&item.recorded_at).unwrap_or(i64::MIN),
-            if item.client_type.starts_with("bmz_") {
-                item.options
-                    .as_ref()
-                    .and_then(|options| options["bmz_event_order"].as_i64())
-                    .unwrap_or(0)
-            } else {
-                0
-            },
-        )
+    out.sort_by(|a, b| {
+        recorded_at_unix_timestamp(&a.recorded_at)
+            .cmp(&recorded_at_unix_timestamp(&b.recorded_at))
+            .then_with(|| a.client_type.cmp(&b.client_type))
+            .then_with(|| a.fumen_sha256.cmp(&b.fumen_sha256))
+            .then_with(|| a.fumen_md5.cmp(&b.fumen_md5))
+            .then_with(|| a.fumen_hash_others.cmp(&b.fumen_hash_others))
     });
 
     (out, groups)
@@ -2780,6 +2762,7 @@ mod tests {
                 capability,
                 answer: SyncCapabilities {
                     sync_cache_version: version.to_string(),
+                    server_now: None,
                     fingerprint_enabled: enabled,
                     fingerprint_protocol: upload_cache::FINGERPRINT_PROTOCOL,
                     final_batch_finalization: true,
@@ -2831,7 +2814,6 @@ mod tests {
                 inserted_scores: scores.len() as i64,
                 skipped_scores: 0,
                 metadata_updated: 0,
-                has_event_metadata_changes: false,
                 errors,
                 debug_updates: Vec::new(),
                 cacheable_indices: indices,
@@ -2908,7 +2890,6 @@ mod tests {
         fingerprint: &mut FingerprintSession,
         items: Vec<ScoreItem>,
         player_stats: Vec<PlayerStats>,
-        bmz: Option<(&str, bool)>,
     ) -> (UploadTotals, i64) {
         let scopes = lr2_scopes(fingerprint, "https://s");
         let parsed_clients = parsed_client_types(&items);
@@ -2928,7 +2909,7 @@ mod tests {
         ))
         .unwrap();
         let succeeded = totals.server_errors.is_empty();
-        fingerprint.finish(&plan.scanned, &scopes, bmz, succeeded);
+        fingerprint.finish(&plan.scanned, &scopes, succeeded);
         (totals, plan.locally_unchanged)
     }
 
@@ -2963,102 +2944,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_version_bypasses_chart_cache_and_bmz_checkpoint_without_acknowledging() {
-        let dir = temp_dir();
-        let items = vec![chart_item("lr2", "a"), chart_item("lr2", "b")];
-        // A previous successful run acknowledged every chart and both versions.
-        let server = FakeServer::new(CapabilityBehavior::Answer, true, "1.0");
-        let mut known = session(&dir, CapabilityLookup::Known(server.answer.clone()));
-        let bmz_scope = known
-            .scope("https://s", "bmz", "/bmz.db", Some("p"))
-            .unwrap();
-        quick_upload(
-            &server,
-            &mut known,
-            items.clone(),
-            vec![stats("lr2")],
-            Some((&bmz_scope, true)),
-        );
-        drop(known);
-
-        let failing = FakeServer::new(CapabilityBehavior::Fail, true, "2.0");
-        let (lookup, user) =
-            tauri::async_runtime::block_on(negotiate(&failing, Duration::from_secs(1)));
-        let mut unknown = FingerprintSession::open_with(Some(dir.clone()), lookup, user, || {
-            Some(upload_cache::StoreGuard::unowned_for_test())
-        });
-        assert!(!unknown.active());
-        // The checkpoint is in scope and present, yet unusable with an unknown version.
-        assert!(unknown.bmz_ignore_cache(&bmz_scope));
-        assert!(bmz_upload_everything(false, true, false, true, true));
-        // Play data only: metadata sync still follows the explicit full flag.
-        assert!(!upload_cache::metadata_sync_requested(false));
-        let (totals, locally_unchanged) = quick_upload(
-            &failing,
-            &mut unknown,
-            items.clone(),
-            vec![stats("lr2")],
-            Some((&bmz_scope, true)),
-        );
-        let sent = failing.sent();
-        assert_eq!(locally_unchanged, 0);
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].scores.len(), 2);
-        assert!(sent[0].is_final && !sent[0].fingerprint_ack);
-        assert_eq!(totals.inserted, 2);
-        drop(unknown);
-
-        // Nothing about the unknown version was recorded.
-        let store = UploadCache::open(&upload_cache::store_path(&dir)).unwrap();
-        assert_eq!(
-            store.stored_bmz_version(&bmz_scope).unwrap().as_deref(),
-            Some("1.0")
-        );
-    }
-
-    #[test]
-    fn old_server_keeps_the_scoped_bmz_checkpoint() {
-        let dir = temp_dir();
-        let legacy = session(&dir, CapabilityLookup::Legacy);
-        assert!(!legacy.active());
-        let scope = legacy
-            .scope("https://s", "bmz", "/bmz.db", Some("p"))
-            .unwrap();
-        assert!(!legacy.bmz_ignore_cache(&scope));
-        assert!(!bmz_upload_everything(false, false, false, true, true));
-        // ...but never a checkpoint from another account/server/source/profile.
-        assert!(bmz_upload_everything(false, false, false, true, false));
-    }
-
-    #[test]
-    fn disabled_chart_filtering_still_honours_the_bmz_replay_version() {
-        let dir = temp_dir();
-        let server = FakeServer::new(CapabilityBehavior::Answer, false, "2.0");
-        let mut disabled = session(&dir, CapabilityLookup::Known(server.answer.clone()));
-        let bmz_scope = disabled
-            .scope("https://s", "bmz", "/bmz.db", Some("p"))
-            .unwrap();
-        assert!(!disabled.active());
-        assert!(disabled.bmz_ignore_cache(&bmz_scope));
-        let items = vec![chart_item("lr2", "a")];
-        quick_upload(
-            &server,
-            &mut disabled,
-            items.clone(),
-            Vec::new(),
-            Some((&bmz_scope, true)),
-        );
-        assert!(!server.sent()[0].fingerprint_ack);
-        drop(disabled);
-        let again = session(&dir, CapabilityLookup::Known(server.answer.clone()));
-        assert!(!again.bmz_ignore_cache(&bmz_scope));
-        let store = UploadCache::open(&upload_cache::store_path(&dir)).unwrap();
-        let lr2_scope = again.scope("https://s", "lr2", "/lr2.db", None).unwrap();
-        // Chart scopes were never acknowledged while filtering was off.
-        assert_eq!(store.stored_version(&lr2_scope).unwrap(), None);
-    }
-
-    #[test]
     fn unchanged_quick_sync_sends_one_final_request_with_stats_and_counts_local_skips() {
         let dir = temp_dir();
         let server = FakeServer::new(CapabilityBehavior::Answer, true, "1.0");
@@ -3069,57 +2954,20 @@ mod tests {
             chart_item("lr2", "c"),
         ];
         let mut first = session(&dir, lookup.clone());
-        let (totals, _) =
-            quick_upload(&server, &mut first, items.clone(), vec![stats("lr2")], None);
+        let (totals, _) = quick_upload(&server, &mut first, items.clone(), vec![stats("lr2")]);
         assert_eq!(totals.inserted, 3);
         drop(first);
 
         let quiet = FakeServer::new(CapabilityBehavior::Answer, true, "1.0");
         let mut second = session(&dir, lookup);
         let (totals, locally_unchanged) =
-            quick_upload(&quiet, &mut second, items, vec![stats("lr2")], None);
+            quick_upload(&quiet, &mut second, items, vec![stats("lr2")]);
         let sent = quiet.sent();
         assert_eq!(locally_unchanged, 3);
         assert_eq!(sent.len(), 1);
         assert!(sent[0].scores.is_empty() && sent[0].is_final && sent[0].stats == 1);
         assert_eq!(totals.inserted, 0);
         assert!(totals.per_client.contains_key("lr2"));
-    }
-
-    #[test]
-    fn failed_run_acknowledges_neither_versions_nor_items() {
-        let dir = temp_dir();
-        let mut server = FakeServer::new(CapabilityBehavior::Answer, true, "4.0");
-        server.batch_error = Some("Score sync error for x: boom".to_string());
-        let lookup = CapabilityLookup::Known(server.answer.clone());
-        let mut failing = session(&dir, lookup.clone());
-        let lr2_scope = failing.scope("https://s", "lr2", "/lr2.db", None).unwrap();
-        let bmz_scope = failing
-            .scope("https://s", "bmz", "/bmz.db", Some("p"))
-            .unwrap();
-        // Unknown stored versions: a forced upload of both scopes.
-        assert!(failing.ignore_cache(&lr2_scope) && failing.bmz_ignore_cache(&bmz_scope));
-        let items = vec![chart_item("lr2", "a")];
-        let (totals, _) = quick_upload(
-            &server,
-            &mut failing,
-            items.clone(),
-            vec![stats("lr2")],
-            Some((&bmz_scope, true)),
-        );
-        assert_eq!(totals.server_errors.len(), 1);
-        drop(failing);
-        let store = UploadCache::open(&upload_cache::store_path(&dir)).unwrap();
-        assert_eq!(store.stored_version(&lr2_scope).unwrap(), None);
-        assert_eq!(store.stored_bmz_version(&bmz_scope).unwrap(), None);
-        assert!(store.acknowledged(&lr2_scope).unwrap().is_empty());
-        drop(store);
-        // The next run therefore resends everything again.
-        let retry = FakeServer::new(CapabilityBehavior::Answer, true, "4.0");
-        let mut again = session(&dir, lookup);
-        assert!(again.bmz_ignore_cache(&bmz_scope));
-        quick_upload(&retry, &mut again, items, Vec::new(), None);
-        assert_eq!(retry.sent()[0].scores.len(), 1);
     }
 
     #[test]
@@ -3142,7 +2990,7 @@ mod tests {
             chart_item("lr2", "b"),
             chart_item("lr2", "c"),
         ];
-        quick_upload(&server, &mut first, items, Vec::new(), None);
+        quick_upload(&server, &mut first, items, Vec::new());
         let scope = first.scope("https://s", "lr2", "/lr2.db", None).unwrap();
         assert_eq!(
             first
@@ -3165,7 +3013,6 @@ mod tests {
             server,
             &mut fingerprint,
             &scopes,
-            None,
             run_ok,
         ))
     }
@@ -3239,14 +3086,13 @@ mod tests {
         let lookup = CapabilityLookup::Known(server.answer.clone());
         let items = vec![chart_item("lr2", "a"), chart_item("beatoraja", "b")];
         let mut first = session(&dir, lookup.clone());
-        quick_upload(&server, &mut first, items.clone(), Vec::new(), None);
+        quick_upload(&server, &mut first, items.clone(), Vec::new());
         drop(first);
 
         // Every LR2 chart is suppressed locally and LR2 has no player stats.
         let quiet = FakeServer::new(CapabilityBehavior::Answer, true, "1.0");
         let mut second = session(&dir, lookup);
-        let (totals, locally_unchanged) =
-            quick_upload(&quiet, &mut second, items, Vec::new(), None);
+        let (totals, locally_unchanged) = quick_upload(&quiet, &mut second, items, Vec::new());
         assert_eq!(locally_unchanged, 1);
         let lr2 = totals.per_client.get("lr2").expect("lr2 row");
         assert_eq!((lr2.inserted, lr2.improved), (0, 0));
@@ -3344,13 +3190,16 @@ mod tests {
             .iter()
             .all(|r| r.account().as_deref() == Some(ACCOUNT_A)));
         // Only A's acknowledged first batch is cached, under A; nothing under
-        // B and no completed version for either account.
+        // B. A’s cache version was installed before the first batch.
         let cache = UploadCache::open(&upload_cache::store_path(&dir)).unwrap();
         assert_eq!(
             cache.acknowledged(&a_scope).unwrap().len(),
             SCORE_BATCH_SIZE
         );
-        assert_eq!(cache.stored_version(&a_scope).unwrap(), None);
+        assert_eq!(
+            cache.stored_version(&a_scope).unwrap().as_deref(),
+            Some("1.0")
+        );
         let b_scope = upload_cache::scope_key(&server.url, ACCOUNT_B, "lr2", "/lr2.db", None);
         assert!(cache.acknowledged(&b_scope).unwrap().is_empty());
         assert_eq!(cache.stored_version(&b_scope).unwrap(), None);
@@ -3419,7 +3268,7 @@ mod tests {
         .unwrap();
         assert_eq!(totals.inserted, 2);
         assert_eq!(store.refresh_calls(), 1);
-        fingerprint.finish(&plan.scanned, &scopes, None, true);
+        fingerprint.finish(&plan.scanned, &scopes, true);
         let a_scope = scopes["lr2"].scope.clone();
         drop(fingerprint);
         let cache = UploadCache::open(&upload_cache::store_path(&dir)).unwrap();
@@ -3428,26 +3277,6 @@ mod tests {
             .requests()
             .iter()
             .all(|r| r.account().as_deref() == Some(ACCOUNT_A)));
-    }
-
-    #[test]
-    fn event_metadata_changes_carry_across_empty_batches_without_legacy_metadata() {
-        let event_repair = serde_json::from_value::<crate::domain::sync_api::SyncResponse>(
-            serde_json::json!({"synced_scores":0,"inserted_scores":0,"metadata_updated":1,"has_event_metadata_changes":true}),
-        ).unwrap();
-        let legacy_metadata = serde_json::from_value::<crate::domain::sync_api::SyncResponse>(
-            serde_json::json!({"synced_scores":0,"inserted_scores":0,"metadata_updated":1}),
-        )
-        .unwrap();
-        let empty = serde_json::from_value::<crate::domain::sync_api::SyncResponse>(
-            serde_json::json!({"synced_scores":0,"inserted_scores":0}),
-        )
-        .unwrap();
-        let changed = score_changes_after_batch(false, &event_repair);
-        assert!(changed);
-        assert!(score_changes_after_batch(changed, &empty));
-        assert!(!score_changes_after_batch(false, &legacy_metadata));
-        assert!(!score_changes_after_batch(false, &empty));
     }
 
     #[test]
@@ -3530,49 +3359,6 @@ mod tests {
         assert_eq!(bmz.len(), 2);
         assert_eq!(bmz[0].recorded_at.as_deref(), Some("2026-11-20T00:00:00Z"));
         assert_eq!(bmz[1].recorded_at.as_deref(), Some("2026-11-22T00:00:00Z"));
-    }
-
-    #[test]
-    fn bmz_origin_segments_survive_daily_dedup_and_upload_ordering() {
-        let mut items = Vec::new();
-        for (order, imported) in [(4, false), (2, false), (3, true), (1, true)] {
-            let mut item = make_item(
-                Some("bmz-chart"),
-                None,
-                None,
-                "bmz_lr2oraja",
-                Some("2026-03-19T00:00:00Z"),
-                Some(5),
-                Some(110),
-            );
-            item.scorehash = Some(format!("bmz-segment-{order}"));
-            item.options =
-                Some(serde_json::json!({"bmz_import_only": imported, "bmz_event_order": order}));
-            items.push(item);
-        }
-        let (mut scores, groups) = dedup_same_day_records(items, march19());
-        assert!(groups.is_empty());
-        assert_eq!(scores.len(), 4);
-        let batches = score_upload_batches(&mut scores);
-        let orders = batches
-            .iter()
-            .flat_map(|batch| batch.iter())
-            .map(|score| {
-                score.options.as_ref().unwrap()["bmz_event_order"]
-                    .as_i64()
-                    .unwrap()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(orders, [1, 2, 3, 4]);
-        assert_eq!(
-            scores
-                .iter()
-                .map(|score| score.options.as_ref().unwrap()["bmz_import_only"]
-                    .as_bool()
-                    .unwrap())
-                .collect::<Vec<_>>(),
-            [true, false, true, false]
-        );
     }
 
     fn make_item(
@@ -3930,10 +3716,7 @@ fn score_changes_after_batch(
     previous: bool,
     response: &crate::domain::sync_api::SyncResponse,
 ) -> bool {
-    previous
-        || response.synced_scores > 0
-        || response.inserted_scores > 0
-        || response.has_event_metadata_changes
+    previous || response.synced_scores > 0 || response.inserted_scores > 0
 }
 
 /// Attribute aggregate API counters exactly by sending one source per batch.

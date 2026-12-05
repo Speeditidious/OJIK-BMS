@@ -78,8 +78,6 @@ pub struct SyncResponse {
     #[serde(default)]
     pub metadata_updated: i64,
     #[serde(default)]
-    pub has_event_metadata_changes: bool,
-    #[serde(default)]
     pub errors: Vec<String>,
     #[serde(default)]
     pub debug_updates: Vec<serde_json::Value>,

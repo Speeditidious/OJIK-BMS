@@ -33,6 +33,9 @@ async def test_capabilities_uses_environment_and_user_version(monkeypatch):
     assert result["fingerprint_enabled"] is False
     monkeypatch.setattr(settings, "SYNC_FINGERPRINT_ENABLED", True)
     result = await get_sync_capabilities(SimpleNamespace(sync_cache_version=0))
+    from time import time
+
+    assert abs(result.pop("server_now") - time()) < 5
     assert result == {"sync_cache_version": "7.0", "fingerprint_enabled": True,
                       "fingerprint_protocol": 1, "final_batch_finalization": True}
 

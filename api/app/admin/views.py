@@ -138,7 +138,12 @@ async def _reset_user_play_data(db, uid: uuid.UUID, client_type: str | None = No
     await db.execute(delete(UserPlayerStats).where(*stats_filter))
 
     if client_type is None:
-        await db.execute(update(User).where(User.id == uid).values(first_synced_at=null()))
+        await db.execute(
+            update(User).where(User.id == uid).values(
+                first_synced_at=null(),
+                sync_cache_version=User.sync_cache_version + 1,
+            )
+        )
         return
 
     await db.execute(
@@ -151,7 +156,8 @@ async def _reset_user_play_data(db, uid: uuid.UUID, client_type: str | None = No
                        THEN first_synced_at - CAST(:client_type AS text)
                        ELSE first_synced_at
                    END
-               )
+               ),
+                   sync_cache_version = sync_cache_version + 1
              WHERE id = :uid
         """),
         {"uid": str(uid), "client_type": client_type},

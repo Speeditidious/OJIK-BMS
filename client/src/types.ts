@@ -15,9 +15,6 @@ export interface ClientConfig {
   bmz_score_db_path: string | null;
   bmz_library_db_path: string | null;
   bmz_player_uuid: string | null;
-  bmz_last_history_id: number | null;
-  bmz_last_course_id: number | null;
-  bmz_last_synced_at: string | null;
   last_synced_at: string | null;
   client_types: ClientType[];
   refresh_token_expire_days: number;
@@ -73,6 +70,7 @@ export interface SyncRequest {
   client_filter: ClientFilter;
   full_sync: boolean;
   /** Sent only after the user confirmed a BMZ profile change. */
+  force_upload?: boolean;
   bmz_confirm_profile_change?: boolean;
 }
 

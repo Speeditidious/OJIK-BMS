@@ -32,6 +32,8 @@ pub type ItemHash = [u8; 32];
 pub struct SyncCapabilities {
     pub sync_cache_version: String,
     #[serde(default)]
+    pub server_now: Option<i64>,
+    #[serde(default)]
     pub fingerprint_enabled: bool,
     #[serde(default)]
     pub fingerprint_protocol: i64,
@@ -56,14 +58,14 @@ pub fn metadata_sync_requested(full_sync: bool) -> bool {
 }
 
 /// `upload_all(scope) = full_sync || ignore_upload_cache(scope)`; used only by
-/// the fingerprint filter and the BMZ incremental branch.
+/// the fingerprint filter.
 pub fn upload_all(full_sync: bool, ignore_upload_cache: bool) -> bool {
     full_sync || ignore_upload_cache
 }
 
 /// Items eligible for fingerprint filtering at all.
 pub fn is_fingerprintable(item: &ScoreItem) -> bool {
-    item.fumen_hash_others.is_none() && !item.client_type.starts_with("bmz_")
+    item.fumen_hash_others.is_none()
 }
 
 /// Write `value` as canonical JSON: object keys sorted recursively, array order
@@ -152,7 +154,7 @@ pub struct UploadPlan {
     pub scanned: HashMap<String, Vec<ItemHash>>,
 }
 
-/// Keep courses, BMZ, items outside known scopes and unacknowledged charts;
+/// Keep courses, items outside known scopes and unacknowledged charts;
 /// drop acknowledged charts unless their scope uploads everything.
 pub fn plan_upload(
     items: Vec<ScoreItem>,
@@ -161,7 +163,7 @@ pub fn plan_upload(
 ) -> UploadPlan {
     let mut plan = UploadPlan::default();
     for item in items {
-        let scope = scopes.get(item.client_type.as_str());
+        let scope = scopes.get(source(&item.client_type));
         let (Some(scope), true) = (scope, is_fingerprintable(&item)) else {
             plan.items.push(item);
             continue;
@@ -184,15 +186,35 @@ pub fn plan_upload(
 }
 
 /// Fingerprints the server explicitly acknowledged in a successful batch.
-/// A batch with any error records nothing, so it is retried next time.
+/// Unacknowledged items remain eligible for a retry.
+fn source(client_type: &str) -> &str {
+    if client_type.starts_with("bmz_") {
+        "bmz"
+    } else {
+        client_type
+    }
+}
+
+pub fn batch_keys(
+    batch: &[ScoreItem],
+    scopes: &HashMap<String, ScopeState>,
+) -> Vec<(String, ItemHash)> {
+    batch
+        .iter()
+        .filter(|item| is_fingerprintable(item))
+        .filter_map(|item| {
+            scopes
+                .get(source(&item.client_type))
+                .map(|scope| (scope.scope.clone(), item_hash(item)))
+        })
+        .collect()
+}
+
 pub fn acknowledged_keys(
     batch: &[ScoreItem],
     response: &SyncResponse,
     scopes: &HashMap<String, ScopeState>,
 ) -> Vec<(String, ItemHash)> {
-    if !response.errors.is_empty() {
-        return Vec::new();
-    }
     let Some(indices) = response.cacheable_indices.as_ref() else {
         return Vec::new();
     };
@@ -202,7 +224,7 @@ pub fn acknowledged_keys(
         .filter(|item| is_fingerprintable(item))
         .filter_map(|item| {
             scopes
-                .get(item.client_type.as_str())
+                .get(source(&item.client_type))
                 .map(|scope| (scope.scope.clone(), item_hash(item)))
         })
         .collect()
@@ -246,147 +268,173 @@ pub fn store_path(app_data_dir: &Path) -> PathBuf {
 
 pub struct UploadCache {
     conn: Connection,
-    run: i64,
 }
 
-impl UploadCache {
-    /// Open the store and begin a run; a corrupt or unreadable store is deleted
-    /// and recreated once (the run then simply uploads everything).
-    pub fn open(path: &Path) -> anyhow::Result<Self> {
-        match Self::open_once(path) {
-            Ok(cache) => Ok(cache),
-            Err(_) => {
-                let _ = std::fs::remove_file(path);
-                Self::open_once(path)
-            }
-        }
-    }
+const SCHEMA_VERSION: i64 = 2;
 
-    fn open_once(path: &Path) -> anyhow::Result<Self> {
+impl UploadCache {
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS sent_items (
-                 scope TEXT NOT NULL, item_hash BLOB NOT NULL, last_seen_run INTEGER NOT NULL,
-                 PRIMARY KEY (scope, item_hash));
-             CREATE TABLE IF NOT EXISTS scope_meta (scope TEXT PRIMARY KEY, sync_cache_version TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS bmz_scope_meta (scope TEXT PRIMARY KEY, sync_cache_version TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL);",
-        )?;
-        // Integrity probe: fail now (and recreate) rather than mid-sync.
-        conn.query_row("SELECT COUNT(*) FROM scope_meta", [], |row| {
-            row.get::<_, i64>(0)
-        })?;
-        conn.execute("INSERT INTO runs (started_at) VALUES (datetime('now'))", [])?;
-        let run = conn.last_insert_rowid();
-        Ok(Self { conn, run })
-    }
-
-    #[cfg(test)]
-    pub fn run_id(&self) -> i64 {
-        self.run
+        let mut conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version != SCHEMA_VERSION {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS sent_items;
+                DROP TABLE IF EXISTS scopes;
+                DROP TABLE IF EXISTS scope_meta;
+                DROP TABLE IF EXISTS bmz_scope_meta;
+                DROP TABLE IF EXISTS runs;
+                CREATE TABLE scopes (
+                    scope_id INTEGER PRIMARY KEY, scope_key TEXT NOT NULL UNIQUE,
+                    kind TEXT NOT NULL, account_key TEXT NOT NULL,
+                    sync_cache_version TEXT, last_used_at INTEGER NOT NULL
+                );
+                CREATE TABLE sent_items (
+                    scope_id INTEGER NOT NULL REFERENCES scopes(scope_id) ON DELETE CASCADE,
+                    item_hash BLOB NOT NULL,
+                    PRIMARY KEY (scope_id, item_hash)
+                ) WITHOUT ROWID;",
+            )?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+        }
+        Ok(Self { conn })
     }
 
     pub fn stored_version(&self, scope: &str) -> anyhow::Result<Option<String>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT sync_cache_version FROM scope_meta WHERE scope = ?1",
-                params![scope],
+                "SELECT sync_cache_version FROM scopes WHERE scope_key = ?1",
+                [scope],
                 |row| row.get(0),
             )
-            .optional()?)
+            .optional()?
+            .flatten())
     }
 
-    pub fn stored_bmz_version(&self, scope: &str) -> anyhow::Result<Option<String>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT sync_cache_version FROM bmz_scope_meta WHERE scope = ?1",
-                params![scope],
-                |row| row.get(0),
-            )
-            .optional()?)
+    pub fn prepare_scope(
+        &mut self,
+        scope: &str,
+        kind: &str,
+        account: &str,
+        version: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO scopes (scope_key, kind, account_key, sync_cache_version, last_used_at)
+            VALUES (?1, ?2, ?3, ?4, unixepoch()) ON CONFLICT(scope_key) DO NOTHING",
+            params![scope, kind, account, version],
+        )?;
+        tx.execute(
+            "DELETE FROM sent_items WHERE scope_id IN
+            (SELECT scope_id FROM scopes WHERE scope_key = ?1 AND sync_cache_version IS NOT ?2)",
+            params![scope, version],
+        )?;
+        tx.execute("UPDATE scopes SET sync_cache_version = ?2 WHERE scope_key = ?1 AND sync_cache_version IS NOT ?2",
+            params![scope, version])?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn acknowledged(&self, scope: &str) -> anyhow::Result<HashSet<ItemHash>> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT item_hash FROM sent_items WHERE scope = ?1")?;
-        let rows = statement.query_map(params![scope], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut statement = self.conn.prepare(
+            "SELECT item_hash FROM sent_items JOIN scopes USING (scope_id) WHERE scope_key = ?1",
+        )?;
+        let rows = statement.query_map([scope], |row| row.get::<_, Vec<u8>>(0))?;
         let mut hashes = HashSet::new();
         for row in rows {
-            if let Ok(hash) = <ItemHash>::try_from(row?.as_slice()) {
-                hashes.insert(hash);
-            }
+            let hash = ItemHash::try_from(row?.as_slice())
+                .map_err(|_| anyhow::anyhow!("Invalid upload fingerprint length"))?;
+            hashes.insert(hash);
         }
         Ok(hashes)
     }
 
-    /// Persist acknowledged fingerprints right after their batch succeeded.
     pub fn record_acknowledged(&mut self, keys: &[(String, ItemHash)]) -> anyhow::Result<()> {
-        let transaction = self.conn.transaction()?;
+        self.write_keys(
+            keys,
+            "INSERT OR IGNORE INTO sent_items
+            SELECT scope_id, ?2 FROM scopes WHERE scope_key = ?1",
+        )
+    }
+
+    fn write_keys(&mut self, keys: &[(String, ItemHash)], sql: &str) -> anyhow::Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
         {
-            let mut statement = transaction.prepare(
-                "INSERT INTO sent_items (scope, item_hash, last_seen_run) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (scope, item_hash) DO UPDATE SET last_seen_run = excluded.last_seen_run",
-            )?;
+            let mut statement = tx.prepare(sql)?;
             for (scope, hash) in keys {
-                statement.execute(params![scope, hash.as_slice(), self.run])?;
+                statement.execute(params![scope, hash.as_slice()])?;
             }
         }
-        transaction.commit()?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// Mark every fingerprint present in this scan as seen by this run.
-    pub fn touch_seen(&mut self, scanned: &HashMap<String, Vec<ItemHash>>) -> anyhow::Result<()> {
-        let transaction = self.conn.transaction()?;
-        {
-            let mut statement = transaction.prepare(
-                "UPDATE sent_items SET last_seen_run = ?3 WHERE scope = ?1 AND item_hash = ?2 AND last_seen_run < ?3",
+    pub fn revoke(&mut self, keys: &[(String, ItemHash)]) -> anyhow::Result<()> {
+        self.write_keys(
+            keys,
+            "DELETE FROM sent_items WHERE item_hash = ?2 AND scope_id =
+            (SELECT scope_id FROM scopes WHERE scope_key = ?1)",
+        )
+    }
+
+    pub fn invalidate(&self, scope: &str) -> anyhow::Result<()> {
+        self.conn.execute(
+            "DELETE FROM sent_items WHERE scope_id =
+            (SELECT scope_id FROM scopes WHERE scope_key = ?1)",
+            [scope],
+        )?;
+        Ok(())
+    }
+
+    pub fn prune(&mut self, scope: &str, scanned: &[ItemHash]) -> anyhow::Result<()> {
+        let seen: HashSet<_> = scanned.iter().copied().collect();
+        let stale: Vec<_> = self
+            .acknowledged(scope)?
+            .difference(&seen)
+            .map(|hash| (scope.to_owned(), *hash))
+            .collect();
+        self.revoke(&stale)
+    }
+
+    pub fn finish_scopes<'a>(
+        &mut self,
+        active: impl Iterator<Item = &'a str>,
+    ) -> anyhow::Result<()> {
+        let active: HashSet<_> = active.collect();
+        let tx = self.conn.transaction()?;
+        for scope in &active {
+            tx.execute(
+                "UPDATE scopes SET last_used_at = unixepoch() WHERE scope_key = ?1",
+                [scope],
             )?;
-            for (scope, hashes) in scanned {
-                for hash in hashes {
-                    statement.execute(params![scope, hash.as_slice(), self.run])?;
-                }
-            }
         }
-        transaction.commit()?;
-        Ok(())
-    }
-
-    /// Drop fingerprints not seen by this run, only within one completely
-    /// scanned scope. Rows touched by a later run are never removed.
-    pub fn prune(&mut self, scope: &str) -> anyhow::Result<usize> {
-        Ok(self.conn.execute(
-            "DELETE FROM sent_items WHERE scope = ?1 AND last_seen_run < ?2",
-            params![scope, self.run],
-        )?)
-    }
-
-    pub fn set_version(&mut self, scope: &str, version: &str) -> anyhow::Result<()> {
-        self.conn.execute(
-            "INSERT INTO scope_meta (scope, sync_cache_version) VALUES (?1, ?2)
-             ON CONFLICT (scope) DO UPDATE SET sync_cache_version = excluded.sync_cache_version",
-            params![scope, version],
-        )?;
-        Ok(())
-    }
-
-    pub fn set_bmz_version(&mut self, scope: &str, version: &str) -> anyhow::Result<()> {
-        self.conn.execute(
-            "INSERT INTO bmz_scope_meta (scope, sync_cache_version) VALUES (?1, ?2)
-             ON CONFLICT (scope) DO UPDATE SET sync_cache_version = excluded.sync_cache_version",
-            params![scope, version],
-        )?;
+        let inactive = {
+            let mut stmt = tx.prepare(
+                "SELECT scope_key FROM scopes ORDER BY last_used_at DESC, scope_id DESC",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for scope in inactive
+            .iter()
+            .filter(|scope| !active.contains(scope.as_str()))
+            .skip(32)
+        {
+            tx.execute("DELETE FROM scopes WHERE scope_key = ?1", [scope])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 }
-
 /// Inequality only: any difference (including a lower value) forces a resend.
 pub fn ignore_upload_cache(stored: Option<&str>, server: &str) -> bool {
     stored != Some(server)
@@ -453,19 +501,6 @@ mod tests {
                 },
             ),
         ])
-    }
-
-    fn response(errors: Vec<&str>, indices: Option<Vec<usize>>) -> SyncResponse {
-        SyncResponse {
-            synced_scores: 0,
-            inserted_scores: 0,
-            skipped_scores: 0,
-            metadata_updated: 0,
-            has_event_metadata_changes: false,
-            errors: errors.into_iter().map(String::from).collect(),
-            debug_updates: Vec::new(),
-            cacheable_indices: indices,
-        }
     }
 
     #[test]
@@ -593,36 +628,17 @@ mod tests {
     }
 
     #[test]
-    fn acknowledgments_require_success_explicit_indices_and_cacheable_items() {
-        let batch = vec![
-            chart("lr2", "a", 1),
-            course("lr2"),
-            bmz("z"),
-            chart("lr2", "b", 2),
-        ];
-        let scopes = scopes(false);
-        assert!(
-            acknowledged_keys(&batch, &response(vec!["boom"], Some(vec![0, 3])), &scopes)
-                .is_empty()
-        );
-        assert!(
-            acknowledged_keys(&batch, &response(vec![], None), &scopes).is_empty(),
-            "missing ack means resend"
-        );
-        let keys = acknowledged_keys(&batch, &response(vec![], Some(vec![0, 1, 2, 9])), &scopes);
-        assert_eq!(keys, vec![("S-lr2".to_string(), item_hash(&batch[0]))]);
-    }
-
-    #[test]
     fn capability_gates_filtering_and_version_comparison_is_inequality() {
         let enabled = SyncCapabilities {
             sync_cache_version: "2.0".into(),
+            server_now: None,
             fingerprint_enabled: true,
             fingerprint_protocol: 1,
             final_batch_finalization: true,
         };
         assert!(enabled.filtering_supported());
         assert!(!SyncCapabilities {
+            server_now: None,
             fingerprint_enabled: false,
             ..enabled.clone()
         }
@@ -652,124 +668,6 @@ mod tests {
     }
 
     #[test]
-    fn store_records_versions_per_scope_and_prunes_only_complete_scopes() {
-        let path = temp_store();
-        let a = chart("lr2", "a", 1);
-        let b = chart("beatoraja", "b", 2);
-        {
-            let mut cache = UploadCache::open(&path).unwrap();
-            cache
-                .record_acknowledged(&[
-                    ("S-lr2".into(), item_hash(&a)),
-                    ("S-bea".into(), item_hash(&b)),
-                ])
-                .unwrap();
-            cache.set_version("S-lr2", "2.0").unwrap();
-            cache.set_bmz_version("S-bmz", "2.0").unwrap();
-            assert_eq!(
-                cache.stored_version("S-lr2").unwrap().as_deref(),
-                Some("2.0")
-            );
-            assert_eq!(
-                cache.stored_version("S-bea").unwrap(),
-                None,
-                "LR2 never acknowledges Beatoraja"
-            );
-            assert_eq!(
-                cache.stored_bmz_version("S-bmz").unwrap().as_deref(),
-                Some("2.0")
-            );
-            assert_eq!(cache.stored_bmz_version("S-lr2").unwrap(), None);
-        }
-        let mut next = UploadCache::open(&path).unwrap();
-        // Only the LR2 scope was scanned completely; Beatoraja (unselected) keeps its rows.
-        next.touch_seen(&HashMap::new()).unwrap();
-        assert_eq!(next.prune("S-lr2").unwrap(), 1);
-        assert!(next.acknowledged("S-lr2").unwrap().is_empty());
-        assert!(next.acknowledged("S-bea").unwrap().contains(&item_hash(&b)));
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn overlapping_runs_never_prune_rows_seen_by_a_later_run() {
-        let path = temp_store();
-        let item = chart("lr2", "a", 1);
-        let key = vec![("S-lr2".to_string(), item_hash(&item))];
-        let mut older = UploadCache::open(&path).unwrap();
-        let mut newer = UploadCache::open(&path).unwrap();
-        assert!(newer.run_id() > older.run_id());
-        newer.record_acknowledged(&key).unwrap();
-        older.touch_seen(&HashMap::new()).unwrap();
-        assert_eq!(older.prune("S-lr2").unwrap(), 0);
-        assert!(newer
-            .acknowledged("S-lr2")
-            .unwrap()
-            .contains(&item_hash(&item)));
-        // The newer run saw the item; its own prune keeps it.
-        newer
-            .touch_seen(&HashMap::from([(
-                "S-lr2".to_string(),
-                vec![item_hash(&item)],
-            )]))
-            .unwrap();
-        assert_eq!(newer.prune("S-lr2").unwrap(), 0);
-        drop(older);
-        drop(newer);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn corrupt_store_is_recreated_and_starts_cold() {
-        let path = temp_store();
-        std::fs::write(&path, b"this is not a sqlite database at all").unwrap();
-        let cache = UploadCache::open(&path).unwrap();
-        assert!(cache.acknowledged("S-lr2").unwrap().is_empty());
-        drop(cache);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn failed_batch_restart_and_empty_final_resend_unacknowledged_items() {
-        let path = temp_store();
-        let items = vec![chart("lr2", "a", 1), chart("lr2", "b", 2)];
-        {
-            let mut cache = UploadCache::open(&path).unwrap();
-            // Batch 1 acknowledged item a; batch 2 failed (errors) and recorded nothing.
-            cache
-                .record_acknowledged(&acknowledged_keys(
-                    &items[..1],
-                    &response(vec![], Some(vec![0])),
-                    &scopes(false),
-                ))
-                .unwrap();
-            cache
-                .record_acknowledged(&acknowledged_keys(
-                    &items[1..],
-                    &response(vec!["boom"], Some(vec![0])),
-                    &scopes(false),
-                ))
-                .unwrap();
-        }
-        let cache = UploadCache::open(&path).unwrap();
-        let acknowledged =
-            HashMap::from([("S-lr2".to_string(), cache.acknowledged("S-lr2").unwrap())]);
-        let plan = plan_upload(items.clone(), &scopes(false), &acknowledged);
-        assert_eq!(plan.items.len(), 1);
-        assert_eq!(item_hash(&plan.items[0]), item_hash(&items[1]));
-        // When everything is acknowledged the plan is empty; the run still sends
-        // one final request (with stats) so the server finalizes earlier batches.
-        let all = HashMap::from([(
-            "S-lr2".to_string(),
-            items.iter().map(item_hash).collect::<HashSet<_>>(),
-        )]);
-        assert!(plan_upload(items.clone(), &scopes(false), &all)
-            .items
-            .is_empty());
-        drop(cache);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
     fn store_guard_is_exclusive() {
         let first = StoreGuard::try_acquire();
         assert!(first.is_some());
@@ -779,5 +677,93 @@ mod tests {
         );
         drop(first);
         assert!(StoreGuard::try_acquire().is_some());
+    }
+    #[test]
+    fn resending_with_no_fresh_ack_revokes_the_previous_approval() {
+        let path = temp_store();
+        let key = ("scope".to_owned(), item_hash(&chart("lr2", "a", 100)));
+        let mut cache = UploadCache::open(&path).unwrap();
+        cache
+            .prepare_scope("scope", "lr2", "user", Some("1"))
+            .unwrap();
+        cache
+            .record_acknowledged(std::slice::from_ref(&key))
+            .unwrap();
+        cache.revoke(std::slice::from_ref(&key)).unwrap();
+        drop(cache);
+        let cache = UploadCache::open(&path).unwrap();
+        assert!(cache.acknowledged("scope").unwrap().is_empty());
+    }
+
+    #[test]
+    fn unchanged_bmz_snapshots_are_suppressed_without_sent_item_writes() {
+        let path = temp_store();
+        let mut cache = UploadCache::open(&path).unwrap();
+        let scopes = HashMap::from([(
+            "bmz".into(),
+            ScopeState {
+                scope: "bmz-scope".into(),
+                upload_all: false,
+            },
+        )]);
+        let items = vec![bmz("a"), bmz("b"), course("bmz_lr2oraja")];
+        let keys = batch_keys(&items, &scopes);
+        assert_eq!(keys.len(), 2);
+        cache
+            .prepare_scope("bmz-scope", "bmz", "user", Some("1"))
+            .unwrap();
+        cache.record_acknowledged(&keys).unwrap();
+        let acknowledged =
+            HashMap::from([("bmz-scope".into(), cache.acknowledged("bmz-scope").unwrap())]);
+        let plan = plan_upload(items, &scopes, &acknowledged);
+        assert_eq!(plan.locally_unchanged, 2);
+        assert_eq!(plan.items.len(), 1);
+        assert!(plan.items[0].fumen_hash_others.is_some());
+        cache
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER forbid_item_deletion BEFORE DELETE ON sent_items
+            BEGIN SELECT RAISE(ABORT, 'sent_items was written'); END;",
+            )
+            .unwrap();
+        cache
+            .prune("bmz-scope", &plan.scanned["bmz-scope"])
+            .unwrap();
+        assert_eq!(cache.acknowledged("bmz-scope").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn newer_version_clears_previous_acknowledgments_and_scope_cleanup_protects_active() {
+        let path = temp_store();
+        let mut cache = UploadCache::open(&path).unwrap();
+        cache
+            .prepare_scope("active", "bmz", "user", Some("1"))
+            .unwrap();
+        let key = ("active".into(), item_hash(&bmz("a")));
+        cache.record_acknowledged(&[key]).unwrap();
+        cache
+            .prepare_scope("active", "bmz", "user", Some("2"))
+            .unwrap();
+        assert!(cache.acknowledged("active").unwrap().is_empty());
+        assert_eq!(
+            cache.stored_version("active").unwrap().as_deref(),
+            Some("2")
+        );
+        for num in 0..34 {
+            cache
+                .prepare_scope(&format!("inactive-{num}"), "lr2", "user", Some("2"))
+                .unwrap();
+        }
+        cache.finish_scopes(["active"].into_iter()).unwrap();
+        let scope_count: i64 = cache
+            .conn
+            .query_row("SELECT count(*) FROM scopes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(scope_count, 33);
+        assert_eq!(
+            cache.stored_version("active").unwrap().as_deref(),
+            Some("2")
+        );
+        assert!(cache.stored_version("inactive-0").unwrap().is_none());
     }
 }
