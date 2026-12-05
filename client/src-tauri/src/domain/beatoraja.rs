@@ -688,7 +688,7 @@ fn row_beatoraja_clear_type(row: &Row<'_>) -> i64 {
     beatoraja_clear_type(get_i64(row, Some("clear")).unwrap_or(0))
 }
 
-fn beatoraja_clear_type(value: i64) -> i64 {
+pub(super) fn beatoraja_clear_type(value: i64) -> i64 {
     match value {
         1 => 1,
         2 => 1,
@@ -710,7 +710,7 @@ fn beatoraja_exscore(judgments: &serde_json::Value) -> i64 {
         + judgments["lgr"].as_i64().unwrap_or(0)
 }
 
-fn normalize_max_clear_type(clear_type: i64, exscore: Option<i64>, notes: Option<i64>) -> i64 {
+pub(super) fn normalize_max_clear_type(clear_type: i64, exscore: Option<i64>, notes: Option<i64>) -> i64 {
     if clear_type != 9 {
         return clear_type;
     }
