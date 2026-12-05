@@ -626,6 +626,11 @@ fn revision23_fixture_oracle() {
         assert_eq!(score.max_combo, row.get(7).unwrap());
     }
     assert!(rows.next().unwrap().is_none());
+    let serialized_bytes = serde_json::to_vec(&parsed.scores).unwrap().len();
+    println!(
+        "BMZ chart array: {} items, {serialized_bytes} bytes",
+        parsed.scores.len()
+    );
     let stats = parsed.stats;
     assert_eq!(
         (stats.playcount, stats.clearcount, stats.playtime),
@@ -694,4 +699,151 @@ fn older_schema_defaults_future_filter_and_cumulative_performance() {
         super::upload_cache::item_hash(&next.scores[0])
     );
     std::fs::remove_file(path).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn course_snapshots_require_stages_and_keep_only_supported_attempts() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE course_scores (
+        id INTEGER PRIMARY KEY, chart_sha256s_json TEXT, played_at INTEGER, clear_type TEXT,
+        course_clear INTEGER, max_ex_score INTEGER, ex_score INTEGER, bp INTEGER, max_combo INTEGER,
+        replay_only INTEGER
+    );
+    CREATE TABLE course_score_charts (course_score_id INTEGER);
+    INSERT INTO course_score_charts VALUES (1), (2), (3), (4), (5);",
+    )
+    .unwrap();
+    let short = json!(["a".repeat(64), "b".repeat(64)]).to_string();
+    let long = json!(vec!["a".repeat(64); 33]).to_string();
+    db.execute(
+        "INSERT INTO course_scores VALUES
+        (1, ?1, 100, 'LightAssistEasy', 0, 1000, 0, 0, 0, 0),
+        (2, ?1, 200, 'Hard', 1, 1000, 800, 12, 70, 0),
+        (3, ?1, 86500, 'Failed', 0, 1000, 400, 24, 40, 0),
+        (4, ?1, 300, 'Max', 1, 1000, 1000, 0, 500, 1),
+        (5, ?2, 400, 'Max', 1, 1000, 1000, 0, 500, 0),
+        (6, ?1, 500, 'Max', 1, 1000, 1000, 0, 500, 0)",
+        [&short, &long],
+    )
+    .unwrap();
+    let assist = parse_courses(&db, 100, &mut Vec::new()).unwrap();
+    assert_eq!(assist[0].clear_type, Some(1));
+    assert_eq!(assist[0].exscore, None);
+    assert_eq!(assist[0].min_bp, None);
+
+    let days = parse_courses(&db, 90000, &mut Vec::new()).unwrap();
+    assert_eq!(days.len(), 2);
+    assert_eq!(assist[0].scorehash, days[0].scorehash);
+    assert_ne!(days[0].scorehash, days[1].scorehash);
+    assert!(days[0]
+        .scorehash
+        .as_deref()
+        .unwrap()
+        .starts_with("bmz:course:"));
+    assert_eq!(days[0].song_hashes.len(), 2);
+    assert_eq!(days[0].play_count, Some(2));
+    assert_eq!(days[1].play_count, Some(3));
+    assert_eq!(days[1].clear_count, Some(1));
+    assert_eq!(days[1].exscore, Some(800));
+    assert_eq!(days[1].min_bp, Some(12));
+    assert_eq!(days[1].notes, Some(500));
+    assert!(days[1].judgments.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn revision23_fixture_quick_full_forced_cache_workflow() {
+    use std::collections::{HashMap, HashSet};
+
+    use super::upload_cache::{batch_keys, plan_upload, ScopeState, UploadCache};
+
+    let Ok(path) = std::env::var("BMZ_FIXTURE_SCORE") else {
+        return;
+    };
+    let fixture = Path::new(&path);
+    let scratch = fixture
+        .parent()
+        .unwrap()
+        .join(format!("workflow-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&scratch).unwrap();
+    let modified = scratch.join("score.db");
+    std::fs::copy(fixture, &modified).unwrap();
+    let modified = modified.to_str().unwrap();
+    let initial = parse_scores(modified, i64::MAX).unwrap();
+
+    let cache_path = scratch.join("cache.sqlite");
+    let scope = "fixture-profile";
+    let scopes = |upload_all| {
+        HashMap::from([(
+            "bmz".into(),
+            ScopeState {
+                scope: scope.into(),
+                upload_all,
+            },
+        )])
+    };
+    let mut cache = UploadCache::open(&cache_path).unwrap();
+    cache
+        .prepare_scope(scope, "bmz", "fixture-account", Some("1"))
+        .unwrap();
+    let cold = plan_upload(initial.scores.clone(), &scopes(true), &HashMap::new());
+    assert_eq!(cold.items.len(), 44);
+    let keys = batch_keys(&cold.items, &scopes(true));
+    cache.record_acknowledged(&keys).unwrap();
+
+    let approvals = |cache: &UploadCache| -> HashMap<String, HashSet<_>> {
+        HashMap::from([(scope.into(), cache.acknowledged(scope).unwrap())])
+    };
+    let quick = plan_upload(initial.scores.clone(), &scopes(false), &approvals(&cache));
+    assert!(quick.items.is_empty());
+    let forced = plan_upload(initial.scores, &scopes(true), &approvals(&cache));
+    assert_eq!(forced.items.len(), 44);
+    cache.revoke(&keys).unwrap();
+    cache.record_acknowledged(&keys).unwrap();
+
+    {
+        let db = Connection::open(modified).unwrap();
+        let mut columns: Vec<_> = get_columns(&db, "score_history")
+            .unwrap()
+            .into_iter()
+            .filter(|name| name != "id")
+            .collect();
+        columns.sort();
+        // Append a duplicate play on the newest day, keeping all source fields valid.
+        let columns = columns.join(", ");
+        db.execute(
+            &format!(
+                "INSERT INTO score_history ({columns}) SELECT {columns}
+            FROM score_history WHERE source_kind = 'Local' AND autoplay = 0
+            ORDER BY played_at DESC, id DESC LIMIT 1"
+            ),
+            [],
+        )
+        .unwrap();
+    }
+    let changed = parse_scores(modified, i64::MAX).unwrap();
+    assert_eq!(changed.stats.playcount, Some(90));
+    let changed = plan_upload(changed.scores, &scopes(false), &approvals(&cache));
+    assert_eq!(changed.items.len(), 1);
+    drop(cache);
+
+    for (label, items) in [
+        ("first full", cold.items),
+        ("unchanged quick", quick.items),
+        ("forced", forced.items),
+        ("changed quick", changed.items),
+    ] {
+        println!(
+            "{label}: {} chart items, {} bytes",
+            items.len(),
+            serde_json::to_vec(&items).unwrap().len()
+        );
+    }
+    println!(
+        "cache bytes after close: {}",
+        std::fs::metadata(&cache_path).unwrap().len()
+    );
+    std::fs::remove_dir_all(scratch).unwrap();
 }

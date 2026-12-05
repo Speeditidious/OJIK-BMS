@@ -49,13 +49,10 @@ class _Fixture:
 
     def payload(self):
         f1, f2, f3, f4 = self.f1, self.f2, self.f3, self.f4
-        native = {"clear_type": 1, "exscore": 50, "notes": 100, "min_bp": 40, "max_combo": 10}
-
-        def bmz(order, day, scorehash):
-            return {"client_type": "bmz_beatoraja", "fumen_sha256": f1["sha"], "fumen_md5": f1["md5"], "scorehash": scorehash,
-                    "clear_type": 1, "exscore": 50, "notes": 100, "min_bp": 40, "max_combo": 10, "play_count": 1, "clear_count": 0,
-                    "options": {"bmz_import_only": False, "bmz_event_order": order, "bmz_baseline": None, "bmz_native_best": native,
-                                "source_kinds": ["Local"], "source_kind": "Lr2"},
+        def bmz(count, day):
+            return {"client_type": "bmz_beatoraja", "fumen_sha256": f1["sha"],
+                    "clear_type": 1, "exscore": 50, "notes": 100, "min_bp": 40, "max_combo": 10,
+                    "play_count": count, "clear_count": 0,
                     "recorded_at": datetime(2026, 11, day, 9, tzinfo=UTC).isoformat()}
 
         course_hash = "f" * 32 + "".join(self.course_md5s)
@@ -81,8 +78,8 @@ class _Fixture:
              "exscore": 1800, "min_bp": 40, "options": {"mode": 0}, "recorded_at": datetime(2026, 11, 14, tzinfo=UTC).isoformat()},
             {"client_type": "beatoraja", "fumen_hash_others": f1["sha"] * 2, "scorehash": "course-b", "clear_type": 4,
              "exscore": 1700, "min_bp": 50, "options": {"mode": 1}, "recorded_at": datetime(2026, 11, 15, tzinfo=UTC).isoformat()},
-            bmz(1, 16, "bmz-1"),
-            bmz(2, 17, "bmz-2"),
+            bmz(1, 16),
+            bmz(2, 17),
         ]
 
 
@@ -152,9 +149,10 @@ async def test_quick_full_forced_alternation_adds_no_rows(monkeypatch):
         assert after_first_quick == baseline
         acked = (await _sync(engine, fx.uid, items, batch=4))["acked"]
 
-        course_and_bmz = {i for i, item in enumerate(items) if item.get("fumen_hash_others") or item["client_type"].startswith("bmz_")}
+        courses = {i for i, item in enumerate(items) if item.get("fumen_hash_others")}
         unknown_chart = next(i for i, item in enumerate(items) if item.get("fumen_sha256") == fx.f4["sha"])
-        assert not acked & course_and_bmz            # always resent
+        assert {i for i, item in enumerate(items) if item["client_type"] == "bmz_beatoraja"} <= acked
+        assert not acked & courses            # always resent
         assert unknown_chart not in acked             # unresolved: a later fumen import must still repair it
         assert {0, 1, 2, 3, 4, 5, 6} <= acked         # resolved+paired charts (f3 paired by this sync's backfill), unplayed row
 
@@ -242,4 +240,62 @@ async def test_acknowledgments_follow_switch_request_and_errors(monkeypatch):
         async with engine.begin() as conn:
             await conn.execute(text("DELETE FROM users WHERE id=:id"), {"id": uid})
             await conn.execute(text("DELETE FROM fumens WHERE md5=:md5"), {"md5": md5})
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bmz_daily_and_course_snapshots_use_normal_score_paths(monkeypatch):
+    url = _disposable_url()
+    if url is None:
+        pytest.skip("Requires the explicitly isolated sync optimization database")
+    from datetime import date
+    from app.routers import sync
+    from app.routers.analysis import _get_daily_plays
+
+    monkeypatch.setattr(sync, "_dispatch_off_loop", lambda *_args: None)
+    monkeypatch.setattr(sync, "_schedule_ranking_recalculation", lambda *_args: None)
+    uid = uuid.uuid4()
+    sha = _hex(256)
+    course_hash = sha + _hex(256)
+    engine = create_async_engine(url)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(text("INSERT INTO users (id, username) VALUES (:uid, :name)"),
+                               {"uid": uid, "name": f"bmz-snapshot-{uid}"})
+            await conn.execute(text("INSERT INTO fumens (sha256, notes_total) VALUES (:sha, 100)"), {"sha": sha})
+        base = {"client_type": "bmz_beatoraja", "fumen_sha256": sha, "notes": 100,
+                "clear_type": 1, "exscore": 100, "judgments": {"epg": 50},
+                "play_count": 1, "clear_count": 0, "recorded_at": "2026-11-20T10:00:00Z"}
+        same_day = {**base, "play_count": 2, "clear_type": 5, "clear_count": 1,
+                    "recorded_at": "2026-11-20T11:00:00Z"}
+        next_day = {**same_day, "play_count": 4, "recorded_at": "2026-11-21T12:00:00Z"}
+        course = {"client_type": "bmz_beatoraja", "fumen_hash_others": course_hash,
+                  "scorehash": "bmz:course:" + _hex(256), "clear_type": 1,
+                  "play_count": 1, "clear_count": 0, "recorded_at": "2026-11-20T10:00:00Z"}
+        course_update = {**course, "play_count": 2, "clear_count": 1, "clear_type": 5}
+        course_next = {**course_update, "play_count": 3, "scorehash": "bmz:course:" + _hex(256),
+                       "recorded_at": "2026-11-21T10:00:00Z"}
+        for item, expected_inserts in [(base, 1), (same_day, 0), (next_day, 1),
+                                       (course, 1), (course_update, 0), (course_next, 1)]:
+            response = await _sync(engine, uid, [item])
+            assert response["errors"] == []
+            assert response["inserted"] == expected_inserts
+            assert response["acked"] == (set() if item.get("fumen_hash_others") else {0})
+        baseline = await _rows(engine, uid)
+        replay = await _sync(engine, uid, [same_day, next_day, course_update, course_next])
+        assert replay["errors"] == []
+        assert replay["inserted"] == replay["synced"] == 0
+        assert await _rows(engine, uid) == baseline
+        async with AsyncSession(engine) as session:
+            days = await _get_daily_plays(
+                SimpleNamespace(id=uid), "bmz", date(2026, 11, 20), date(2026, 11, 22), session,
+            )
+            assert days == {"2026-11-20": 2, "2026-11-21": 2}
+            courses = (await session.execute(text("""
+                SELECT play_count, clear_type FROM user_scores
+                WHERE user_id = :uid AND fumen_hash_others IS NOT NULL
+                ORDER BY recorded_at
+            """), {"uid": uid})).all()
+            assert courses == [(2, 5), (3, 5)]
+    finally:
         await engine.dispose()
