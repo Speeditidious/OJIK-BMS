@@ -27,12 +27,9 @@ export function Dialog({
 }) {
   const { t } = useTranslation();
   const dialogRef = useRef<HTMLDivElement>(null);
-  // Only dialogs with an explicit initial focus target use the latest-handler ref, so a re-rendering
-  // parent cannot re-run the effect and pull focus back. Others keep the original onClose dependency.
+  // Keep the latest handler without re-running the focus effect on every parent render.
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
-  const useCloseRef = Boolean(initialFocusSelector);
-  const effectClose = useCloseRef ? undefined : onClose;
   const previouslyFocused = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -42,7 +39,7 @@ export function Dialog({
     function handleKey(event: KeyboardEvent) {
       if (event.key === "Escape" && dismissable) {
         event.preventDefault();
-        (useCloseRef ? onCloseRef.current : effectClose)?.();
+        onCloseRef.current?.();
       }
       if (event.key === "Tab" && dialogRef.current) {
         const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
@@ -72,7 +69,7 @@ export function Dialog({
       window.clearTimeout(id);
       previouslyFocused.current?.focus?.();
     };
-  }, [open, effectClose, dismissable, useCloseRef, initialFocusSelector]);
+  }, [open, dismissable, initialFocusSelector]);
 
   if (!open) return null;
 

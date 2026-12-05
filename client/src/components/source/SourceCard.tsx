@@ -118,11 +118,11 @@ export interface SourceCardProps {
   config: ClientConfig;
   onUpdate: (patch: Partial<ClientConfig>) => void;
   onPickError?: (message: string) => void;
-  /** BMZ only: locks path editing while a sync is running. LR2 / Beatoraja stay editable, as in production. */
+  /** Locks path editing (used while a sync is running). */
   disabled?: boolean;
-  /** BMZ dashboard only: the header becomes a disclosure toggle. LR2 / Beatoraja and the wizard are always expanded. */
+  /** Dashboard only: the header becomes a disclosure toggle. The wizard omits it (always expanded). */
   collapsible?: boolean;
-  /** Ignored unless `collapsible` and `client === "bmz"`. */
+  /** Ignored unless `collapsible`. */
   expanded?: boolean;
   onToggleExpanded?: () => void;
 }
@@ -132,18 +132,15 @@ export function SourceCard({
   config,
   onUpdate: rawOnUpdate,
   onPickError,
-  disabled: disabledProp,
-  collapsible: collapsibleProp,
+  disabled,
+  collapsible,
   expanded,
   onToggleExpanded,
 }: SourceCardProps) {
   const { t } = useTranslation();
   const bodyId = useId();
-  // The disclosure and the sync-time path lock are BMZ-only; legacy cards keep their production behaviour.
-  const disabled = client === "bmz" && Boolean(disabledProp);
-  const collapsible = client === "bmz" && Boolean(collapsibleProp);
   const isOpen = !collapsible || Boolean(expanded);
-  // Every BMZ path mutation (typing, picker, native drop, library probe) goes through this guard.
+  // Every path mutation (typing, picker, native drop, detection, library probe) goes through this guard.
   // It reads the lock at call time, so listeners and async results created before a sync started cannot write.
   const lockedRef = useRef(Boolean(disabled));
   lockedRef.current = Boolean(disabled);
@@ -359,20 +356,15 @@ export function SourceCard({
           <Badge tone={statusTone}>{statusLabel}</Badge>
         </header>
       )}
-      {collapsible ? (
-        <div id={bodyId} className="source-card-body" hidden={!isOpen}>
+      <div id={bodyId} className="source-card-body" hidden={!isOpen}>
+        {collapsible ? (
           <div className="source-card-status">
             <Badge tone={statusTone}>{statusLabel}</Badge>
           </div>
-          {showBmzFirstSyncNote ? <BmzFirstSyncNote /> : null}
-          {paths}
-        </div>
-      ) : (
-        <>
-          {showBmzFirstSyncNote ? <BmzFirstSyncNote /> : null}
-          {paths}
-        </>
-      )}
+        ) : null}
+        {showBmzFirstSyncNote ? <BmzFirstSyncNote /> : null}
+        {paths}
+      </div>
     </article>
   );
 }

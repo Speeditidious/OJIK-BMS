@@ -361,10 +361,10 @@ export default function App() {
               client={client}
               config={config}
               onUpdate={update}
-              disabled={client === "bmz" && isSyncRunning}
-              collapsible={client === "bmz"}
-              expanded={client === "bmz" ? sourceDisclosure.isExpanded(client) : undefined}
-              onToggleExpanded={client === "bmz" ? () => sourceDisclosure.toggle(client) : undefined}
+              disabled={isSyncRunning}
+              collapsible
+              expanded={sourceDisclosure.isExpanded(client)}
+              onToggleExpanded={() => sourceDisclosure.toggle(client)}
               onPickError={(msg) => toast.push({ tone: "warn", title: t("client.app.toasts.pathPickErrorTitle"), message: msg })}
             />
           ))}
