@@ -127,6 +127,14 @@ impl SyncText {
         }
     }
 
+    fn bmz_server_error(&self) -> &'static str {
+        match self.language {
+            SyncLanguage::Ko => "서버 오류로 BMZ 기록 동기화를 건너뛰었습니다. 잠시 후 다시 시도해주세요.",
+            SyncLanguage::En => "BMZ sync was skipped due to a server error. Please try again later.",
+            SyncLanguage::Ja => "サーバーエラーのため、BMZの同期をスキップしました。しばらくしてから再度お試しください。",
+        }
+    }
+
     fn bmz_processing(&self) -> &'static str {
         match self.language {
             SyncLanguage::Ko => "BMZ score.db 플레이 기록과 통계 처리 중",
@@ -1496,7 +1504,7 @@ async fn run_sync(
             fingerprint
                 .capability()
                 .and_then(|capability| capability.server_now)
-                .ok_or_else(|| anyhow::anyhow!("A server update is required to sync BMZ."))
+                .ok_or_else(|| anyhow::anyhow!(text.bmz_server_error()))
                 .and_then(|now| bmz::parse_scores(path, now))
         });
 
@@ -2726,6 +2734,19 @@ fn dedup_same_day_records(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_bmz_server_clock_uses_localized_message() {
+        assert_eq!(
+            SyncText::new("ko").bmz_server_error(),
+            "서버 오류로 BMZ 기록 동기화를 건너뛰었습니다. 잠시 후 다시 시도해주세요."
+        );
+        assert_eq!(
+            SyncText::new("en").bmz_server_error(),
+            "BMZ sync was skipped due to a server error. Please try again later."
+        );
+        assert_eq!(SyncText::new("ja").bmz_server_error(), "サーバーエラーのため、BMZの同期をスキップしました。しばらくしてから再度お試しください。");
+    }
 
     // ── Orchestration: negotiation, fallback, finalization (fake server) ──────
 

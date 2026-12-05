@@ -1,8 +1,15 @@
 .source-grid {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
 }
+
+@media (max-width: 920px) {
+  .source-grid { grid-template-columns: 1fr; }
+}
+
+/* LR2 / Beatoraja stay expanded side by side; the collapsible BMZ card spans the full row. */
+.source-card.is-collapsible { grid-column: 1 / -1; }
 
 .source-card {
   position: relative;

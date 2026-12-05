@@ -118,11 +118,11 @@ export interface SourceCardProps {
   config: ClientConfig;
   onUpdate: (patch: Partial<ClientConfig>) => void;
   onPickError?: (message: string) => void;
-  /** Locks path editing (used while a sync is running). */
+  /** BMZ only: locks path editing while a sync is running. LR2 / Beatoraja stay editable, as in production. */
   disabled?: boolean;
-  /** Dashboard only: the header becomes a disclosure toggle. The wizard omits it (always expanded). */
+  /** BMZ dashboard only: the header becomes a disclosure toggle. LR2 / Beatoraja and the wizard are always expanded. */
   collapsible?: boolean;
-  /** Ignored unless `collapsible`. */
+  /** Ignored unless `collapsible` and `client === "bmz"`. */
   expanded?: boolean;
   onToggleExpanded?: () => void;
 }
@@ -132,15 +132,18 @@ export function SourceCard({
   config,
   onUpdate: rawOnUpdate,
   onPickError,
-  disabled,
-  collapsible,
+  disabled: disabledProp,
+  collapsible: collapsibleProp,
   expanded,
   onToggleExpanded,
 }: SourceCardProps) {
   const { t } = useTranslation();
   const bodyId = useId();
+  // The disclosure and the sync-time path lock are BMZ-only; legacy cards keep their production behaviour.
+  const disabled = client === "bmz" && Boolean(disabledProp);
+  const collapsible = client === "bmz" && Boolean(collapsibleProp);
   const isOpen = !collapsible || Boolean(expanded);
-  // Every path mutation (typing, picker, native drop, detection, library probe) goes through this guard.
+  // Every BMZ path mutation (typing, picker, native drop, library probe) goes through this guard.
   // It reads the lock at call time, so listeners and async results created before a sync started cannot write.
   const lockedRef = useRef(Boolean(disabled));
   lockedRef.current = Boolean(disabled);
@@ -295,38 +298,31 @@ export function SourceCard({
     }
   }
 
-  const body = (
-    <>
-      {collapsible ? (
-        <div className="source-card-status">
-          <Badge tone={statusTone}>{statusLabel}</Badge>
-        </div>
-      ) : null}
+  // Rev 23 keeps no BMZ checkpoints; the profile UUID is stored by the first completed BMZ run.
+  const showBmzFirstSyncNote = client === "bmz" && !config.bmz_player_uuid;
 
-      {client === "bmz" && !config.bmz_last_synced_at ? <BmzFirstSyncNote /> : null}
-
-      <div className="source-card-paths">
-        {fields.map((field) => (
-          <PathField
-            key={field.pathKey as string}
-            label={t(field.labelKey)}
-            value={(config[field.pathKey] as string) ?? ""}
-            inputName={`ojik-${field.pathKey as string}`}
-            onChange={(next) =>
-              setFieldValue(field, next || null)
-            }
-            onBrowse={() => handleBrowse(field)}
-            onDrop={(hint) => handleFieldDrop(field, hint)}
-            dropTargetKey={field.pathKey as string}
-            dropOver={activeDropKey === field.pathKey}
-            required={field.required}
-            hint={t(field.hintKey)}
-            validity={validityMap[field.pathKey as string] ?? null}
-            disabled={disabled}
-          />
-        ))}
-      </div>
-    </>
+  const paths = (
+    <div className="source-card-paths">
+      {fields.map((field) => (
+        <PathField
+          key={field.pathKey as string}
+          label={t(field.labelKey)}
+          value={(config[field.pathKey] as string) ?? ""}
+          inputName={`ojik-${field.pathKey as string}`}
+          onChange={(next) =>
+            setFieldValue(field, next || null)
+          }
+          onBrowse={() => handleBrowse(field)}
+          onDrop={(hint) => handleFieldDrop(field, hint)}
+          dropTargetKey={field.pathKey as string}
+          dropOver={activeDropKey === field.pathKey}
+          required={field.required}
+          hint={t(field.hintKey)}
+          validity={validityMap[field.pathKey as string] ?? null}
+          disabled={disabled}
+        />
+      ))}
+    </div>
   );
 
   return (
@@ -363,9 +359,20 @@ export function SourceCard({
           <Badge tone={statusTone}>{statusLabel}</Badge>
         </header>
       )}
-      <div id={bodyId} className="source-card-body" hidden={!isOpen}>
-        {body}
-      </div>
+      {collapsible ? (
+        <div id={bodyId} className="source-card-body" hidden={!isOpen}>
+          <div className="source-card-status">
+            <Badge tone={statusTone}>{statusLabel}</Badge>
+          </div>
+          {showBmzFirstSyncNote ? <BmzFirstSyncNote /> : null}
+          {paths}
+        </div>
+      ) : (
+        <>
+          {showBmzFirstSyncNote ? <BmzFirstSyncNote /> : null}
+          {paths}
+        </>
+      )}
     </article>
   );
 }
