@@ -29,7 +29,7 @@ from app.models.course import Course
 from app.models.goal import UserGoal
 from app.models.score import UserScore
 from app.services.ranking_calculator import RANK_ORDER
-from app.utils.client_types import eligible_score, judgment_family
+from app.utils.client_types import judgment_family
 
 # Position lookup for RANK_ORDER; a rank not in this table (or None) is
 # treated as sitting below "F", i.e. position -1.
@@ -111,7 +111,6 @@ async def compute_chart_baseline(
             UserScore.user_id == user_id,
             UserScore.client_type == client_type,
             UserScore.fumen_hash_others.is_(None),
-            eligible_score(UserScore),
             condition,
         )
     )
@@ -178,7 +177,6 @@ async def compute_course_baseline(
         ).where(
             UserScore.user_id == user_id,
             UserScore.client_type == client_type,
-            eligible_score(UserScore),
             condition,
         )
     )

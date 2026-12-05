@@ -10,7 +10,7 @@ import uuid
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.fumen import Fumen, UserFumenTag
@@ -21,7 +21,6 @@ from app.services.client_aggregation import (
     PerClientBest,
     aggregate_source_client,
 )
-from app.utils.client_types import eligible_score
 
 FumenKey = uuid.UUID
 
@@ -66,6 +65,23 @@ def _compute_rate_rank(exscore: int, notes_total: int) -> tuple[float, str]:
 
 # ── Public functions ───────────────────────────────────────────────────────────
 
+def score_matches_fumen():
+    """Match chart rows by canonical ID, then by SHA or LR2's MD5-only identity."""
+    return and_(
+        UserScore.fumen_hash_others.is_(None),
+        or_(
+            UserScore.fumen_id == Fumen.fumen_id,
+            and_(
+                UserScore.fumen_id.is_(None),
+                or_(
+                    UserScore.fumen_sha256 == Fumen.sha256,
+                    and_(UserScore.fumen_sha256.is_(None), UserScore.fumen_md5 == Fumen.md5),
+                ),
+            ),
+        ),
+    )
+
+
 async def fetch_user_score_map(
     db: AsyncSession,
     user_id: uuid.UUID,
@@ -73,8 +89,7 @@ async def fetch_user_score_map(
 ) -> dict[FumenKey, TableFumenScore]:
     """Build per-fumen aggregated best user scores for a list of fumens.
 
-    Mirrors the logic inlined in tables.py::get_table_songs, using the
-    normalized ``user_scores.fumen_id`` fast path.
+    Integrated play counts use the maximum across all driver rows for a chart.
     """
     if not fumens:
         return {}
@@ -82,21 +97,16 @@ async def fetch_user_score_map(
     fumen_ids = [f.fumen_id for f in fumens]
 
     score_rows_result = await db.execute(
-        select(UserScore).where(
-            UserScore.user_id == user_id,
-            UserScore.fumen_id.in_(fumen_ids),
-            eligible_score(UserScore),
-        ).order_by(UserScore.recorded_at.desc().nullslast())
+        select(Fumen.fumen_id, UserScore)
+        .join(UserScore, score_matches_fumen())
+        .where(UserScore.user_id == user_id, Fumen.fumen_id.in_(fumen_ids))
+        .order_by(UserScore.recorded_at.desc().nullslast())
     )
-    score_rows = score_rows_result.scalars().all()
 
     notes_map: dict[FumenKey, int | None] = {f.fumen_id: f.notes_total for f in fumens}
 
     per_fumen_client: dict[FumenKey, dict[str, dict[str, Any]]] = {}
-    for s in score_rows:
-        if s.fumen_id is None:
-            continue
-        key = s.fumen_id
+    for key, s in score_rows_result.all():
         per_client = per_fumen_client.setdefault(key, {})
         ct = s.client_type
         if ct not in per_client:
@@ -135,7 +145,8 @@ async def fetch_user_score_map(
                 raw["rank"] = entry["rank"]
             if entry["min_bp"] is not None and (raw["min_bp"] is None or entry["min_bp"] < raw["min_bp"]):
                 raw["min_bp"] = entry["min_bp"]
-            raw["play_count"] = max(raw["play_count"] or 0, entry["play_count"] or 0)
+            if entry["play_count"] is not None:
+                raw["play_count"] = max(raw["play_count"] or 0, entry["play_count"])
             _ = client_label  # used implicitly via raw["best_client_type"]
 
         source_client, source_client_detail = aggregate_source_client(
@@ -169,7 +180,7 @@ async def fetch_user_score_map(
             source_client_detail=source_client_detail,
             options=raw["options"],
             client_type=raw["best_client_type"],
-            play_count=raw["play_count"] or None,
+            play_count=raw["play_count"],
         )
 
     return score_map

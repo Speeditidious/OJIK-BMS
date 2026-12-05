@@ -10,7 +10,6 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.score import UserScore
-from app.utils.client_types import eligible_score
 
 
 def _effective_ts(row) -> datetime | None:
@@ -238,7 +237,6 @@ async def fetch_fumen_candidate_user_ids(
         select(UserScore.user_id)
         .where(
             UserScore.fumen_hash_others.is_(None),
-            eligible_score(UserScore),
             or_(*identity),
             effective_ts >= start,
             effective_ts < end,
@@ -269,7 +267,7 @@ async def fetch_fumen_candidate_user_ids(
             .label("rn"),
         )
         .join(eligible_users, eligible_users.c.user_id == UserScore.user_id)
-        .where(UserScore.fumen_hash_others.is_(None), eligible_score(UserScore), or_(*identity))
+        .where(UserScore.fumen_hash_others.is_(None), or_(*identity))
         .cte("ranked_scores")
     )
     sort_columns = {
@@ -318,7 +316,6 @@ async def fetch_fumen_score_rows(
 
     query = select(UserScore).where(
         UserScore.fumen_hash_others.is_(None),
-        eligible_score(UserScore),
         or_(*identity),
     )
     if only_user_id is not None:

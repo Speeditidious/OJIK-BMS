@@ -82,3 +82,39 @@ async def test_chart_plays_filter_uses_cumulative_max(count_session):
         _build_field_condition("plays", ">=25", SimpleNamespace(id=user_id), aggregate)
     ))
     assert matching.all() == [higher.fumen_id]
+
+
+@pytest.mark.asyncio
+async def test_unlinked_lr2_snapshots_and_personal_sort_share_integrated_count(count_session):
+    """The counter includes unlinked MD5-only history and excludes course rows."""
+    from app.routers.fumens import _build_sort_cols
+    from app.routers.scores import get_fumen_row_detail
+
+    user = SimpleNamespace(id=uuid.uuid4())
+    now = datetime.now(UTC)
+    chart = Fumen(fumen_id=uuid.uuid4(), md5="c" * 32, sha256="c" * 64, created_at=now, updated_at=now)
+    lower = Fumen(fumen_id=uuid.uuid4(), md5="d" * 32, created_at=now, updated_at=now)
+    count_session.add_all([chart, lower])
+    for day, plays in enumerate([47, 50, 51, 51], start=1):
+        count_session.add(UserScore(
+            id=uuid.uuid4(), user_id=user.id, client_type="lr2", fumen_md5=chart.md5, play_count=plays,
+            clear_type=5, exscore=201-day, synced_at=datetime(2026, 11, day, tzinfo=UTC),
+        ))
+    count_session.add_all([
+        UserScore(id=uuid.uuid4(), synced_at=now, user_id=user.id, client_type="beatoraja", fumen_id=chart.fumen_id, play_count=42, clear_type=5),
+        UserScore(id=uuid.uuid4(), synced_at=now, user_id=user.id, client_type="bmz_lr2oraja", fumen_id=chart.fumen_id, play_count=3, clear_type=5),
+        UserScore(id=uuid.uuid4(), synced_at=now, user_id=user.id, client_type="lr2", fumen_id=lower.fumen_id, play_count=50),
+        UserScore(id=uuid.uuid4(), synced_at=now, user_id=user.id, client_type="lr2", fumen_id=chart.fumen_id, play_count=1000, fumen_hash_others="course"),
+    ])
+    await count_session.flush()
+    scores = await fetch_user_score_map(count_session, user.id, [chart, lower])
+    assert scores[chart.fumen_id].play_count == 51
+    detail = await get_fumen_row_detail(chart.fumen_id, None, None, user, count_session)
+    assert detail.play_count == 51
+    assert {r.client_type: r.play_count for r in detail.records} == {
+        "lr2": 51, "beatoraja": 42, "bmz_lr2oraja": 3,
+    }
+    aggregate = _build_score_agg_subquery(user.id)
+    query = sa.select(Fumen.fumen_id).join(aggregate, aggregate.c.fumen_id == Fumen.fumen_id)
+    ordered = (await count_session.scalars(query.order_by(*_build_sort_cols("personal_plays", "desc", aggregate)))).all()
+    assert ordered == [chart.fumen_id, lower.fumen_id]

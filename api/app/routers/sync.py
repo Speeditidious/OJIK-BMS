@@ -29,7 +29,6 @@ from app.services.score_row_detail import match_course_from_hash
 from app.utils.client_types import (
     SCORE_CLIENT_TYPES,
     STATS_CLIENT_TYPES,
-    eligible_score,
     is_bmz,
     judgment_family,
     effective_score_time,
@@ -538,8 +537,6 @@ async def _fetch_current_bests(
                 "_latest_fumen_id": None,
             }
         entry = bests[key]
-        if (row.options or {}).get("history_only"):
-            continue
         if row.clear_type is not None and (entry["clear_type"] is None or row.clear_type > entry["clear_type"]):
             entry["clear_type"] = row.clear_type
         if row.exscore is not None and (entry["exscore"] is None or row.exscore > entry["exscore"]):
@@ -725,7 +722,7 @@ async def _fetch_same_day_rows(
         )
     )
     for row in rows_result.scalars().all():
-        if row.recorded_at is None or (row.options or {}).get("history_only"):
+        if row.recorded_at is None:
             continue
         d = row.recorded_at.date()
         hash_key = row.fumen_sha256 or row.fumen_md5
@@ -1547,7 +1544,7 @@ async def get_sync_status(
 ) -> dict[str, Any]:
     """Get sync status for the current user."""
     scores_count = await db.execute(
-        select(func.count(UserScore.id)).where(UserScore.user_id == current_user.id, eligible_score(UserScore))
+        select(func.count(UserScore.id)).where(UserScore.user_id == current_user.id)
     )
     last_synced = await db.execute(
         select(func.max(UserScore.synced_at)).where(UserScore.user_id == current_user.id)

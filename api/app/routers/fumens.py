@@ -33,6 +33,7 @@ from app.services.fumen_user_scores import (
     TableFumenScore,
     UserTagRead,
     fetch_user_score_map,
+    score_matches_fumen,
     fetch_user_tag_map,
 )
 from app.services.level_display_preferences import (
@@ -42,7 +43,6 @@ from app.services.level_display_preferences import (
 from app.services.ranking_content import record_fumen_tables, record_hash_tables
 from app.utils.client_types import (
     FUMEN_DETAIL_CLIENT_TYPES,
-    eligible_score,
     score_client_filter,
 )
 from app.utils.numeric_filter import numeric_clause, parse_length_to_ms
@@ -94,7 +94,7 @@ FumenSearchMode = Literal["basic", "regex"]
 
 _SCORE_FIELDS = frozenset({"clear", "bp", "rate", "rank", "score", "plays", "option", "env"})
 _AGG_SCORE_FIELDS = frozenset({"clear", "bp", "rate", "rank", "score", "plays"})
-_SCORE_SORT_FIELDS = frozenset({"clear", "bp", "rate", "rank", "score"})
+_SCORE_SORT_FIELDS = frozenset({"clear", "bp", "rate", "rank", "score", "personal_plays"})
 _TEXT_SEARCH_FIELDS = frozenset({"title_artist", "title", "artist"})
 
 
@@ -215,8 +215,7 @@ def _build_score_agg_subquery(user_id: _uuid.UUID) -> Any:
     )
     score_join_cond = and_(
         UserScore.user_id == user_id,
-        UserScore.fumen_id == Fumen.fumen_id,
-        eligible_score(UserScore),
+        score_matches_fumen(),
     )
     return (
         select(
@@ -245,7 +244,6 @@ def _score_exists_cond(user_id: _uuid.UUID, cond: Any) -> Any:
         select(literal(1)).select_from(UserScore).where(
             UserScore.user_id == user_id,
             UserScore.fumen_id == Fumen.fumen_id,
-            eligible_score(UserScore),
             cond,
         )
     )
@@ -500,7 +498,7 @@ def _build_sort_cols(sort_by: str, sort_dir: str, score_agg: Any | None) -> list
             "bp": score_agg.c.best_min_bp,
             "rate": score_agg.c.best_rate,
             "rank": score_agg.c.rank_order,
-            "plays": score_agg.c.total_plays,
+            "personal_plays": score_agg.c.total_plays,
         }
         if sort_by in score_col_map:
             col = score_col_map[sort_by]

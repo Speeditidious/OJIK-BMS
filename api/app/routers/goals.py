@@ -39,7 +39,7 @@ from app.services.ranking_calculator import CLEAR_TYPE_TO_LAMP_NAME
 from app.services.ranking_calculator import _song_rating as _rate_chart
 from app.services.ranking_config import get_effective_dans, get_ranking_config
 from app.services.table_level_order import split_table_level_order
-from app.utils.client_types import BMZ_SCORE_CLIENT_TYPES, eligible_score
+from app.utils.client_types import BMZ_SCORE_CLIENT_TYPES
 
 router = APIRouter(prefix="/goals", tags=["goals"])
 
@@ -566,7 +566,7 @@ async def _resolve_default_client_type(user_id: uuid.UUID, db: AsyncSession) -> 
         return client_type
     rules = await db.execute(
         select(UserScore.client_type)
-        .where(UserScore.user_id == user_id, UserScore.client_type.in_(BMZ_SCORE_CLIENT_TYPES), eligible_score(UserScore))
+        .where(UserScore.user_id == user_id, UserScore.client_type.in_(BMZ_SCORE_CLIENT_TYPES))
         .order_by(UserScore.synced_at.desc(), UserScore.recorded_at.desc(), UserScore.id.desc())
         .limit(1)
     )

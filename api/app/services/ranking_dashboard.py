@@ -27,7 +27,7 @@ from app.services.ranking_calculator import (
     standardize_rating,
 )
 from app.services.ranking_config import TableRankingConfig
-from app.utils.client_types import is_bmz, score_eligibility_sql
+from app.utils.client_types import is_bmz
 from app.utils.score_rank import max_minus_score
 from app.utils.text_normalization import loose_text_matches
 
@@ -444,7 +444,6 @@ async def _query_per_client_bests(
                        ) AS rn
                 FROM user_scores us
                 WHERE us.user_id = :user_id
-                  AND ({score_eligibility_sql()})
                   AND us.fumen_id IN (SELECT fumen_id FROM target_fumens)
             ),
             joined AS (
@@ -523,7 +522,6 @@ async def _query_best_state_times(
             JOIN users u ON u.id = us.user_id
             JOIN target_fumens tf ON us.fumen_id = tf.fumen_id
             WHERE us.user_id = :user_id
-                  AND ({score_eligibility_sql()})
               AND us.fumen_hash_others IS NULL
             ORDER BY effective_ts ASC NULLS LAST, us.id
         """),
@@ -941,7 +939,6 @@ async def _fetch_table_score_rows(
                 COALESCE(us.recorded_at, us.synced_at) AS effective_ts
             FROM user_scores us
             WHERE us.user_id = :user_id
-                  AND ({score_eligibility_sql()})
               AND us.fumen_hash_others IS NULL
               AND COALESCE(us.recorded_at, us.synced_at)::date <= :until_date
               AND us.fumen_id IN (

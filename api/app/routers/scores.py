@@ -34,7 +34,6 @@ from app.services.score_row_detail import (
     pick_best_per_client,
 )
 from app.utils.client_types import (
-    eligible_score,
     score_client_filter,
 )
 
@@ -168,7 +167,7 @@ async def get_my_scores(
     db: AsyncSession = Depends(get_db),
 ) -> list[UserScoreRead]:
     """Get current user's scores."""
-    query = select(UserScore).where(UserScore.user_id == current_user.id, eligible_score(UserScore))
+    query = select(UserScore).where(UserScore.user_id == current_user.id)
 
     if client_type:
         query = query.where(score_client_filter(UserScore.client_type, client_type))
@@ -264,7 +263,7 @@ async def get_scores_for_fumen(
 
     result = await db.execute(
         select(UserScore)
-        .where(UserScore.user_id == target_user.id, eligible_score(UserScore), *condition)
+        .where(UserScore.user_id == target_user.id, *condition)
         .order_by(func.coalesce(UserScore.recorded_at, UserScore.synced_at).desc().nullslast())
     )
     scores = result.scalars().all()
@@ -349,6 +348,7 @@ class FumenRowDetailResponse(BaseModel):
     keymode: int | None
     detail_basis: str
     records: list[RowDetailRecord]
+    play_count: int | None = None
 
 
 class CourseRowDetailRecord(BaseModel):
@@ -401,7 +401,6 @@ async def get_course_row_detail(
     score_query = select(UserScore).where(
         UserScore.user_id == target_user.id,
         UserScore.fumen_hash_others == course_hash,
-        eligible_score(UserScore),
     )
     if score_id is not None:
         score_query = score_query.where(UserScore.id == score_id)
@@ -546,7 +545,6 @@ async def get_score_row_detail(
             UserScore.id == score_id,
             UserScore.user_id == target_user.id,
             UserScore.fumen_hash_others.is_(None),
-            eligible_score(UserScore),
         )
     )
     score = score_result.scalar_one_or_none()
@@ -626,7 +624,6 @@ async def get_fumen_row_detail(
     base_condition = (
         UserScore.user_id == target_user.id,
         UserScore.fumen_hash_others.is_(None),
-        eligible_score(UserScore),
         or_(*identity_conditions),
     )
 
@@ -647,6 +644,12 @@ async def get_fumen_row_detail(
 
     result = await db.execute(query)
     all_scores = result.scalars().all()
+    plays_by_client: dict[str, int] = {}
+    for score in all_scores:
+        if score.play_count is not None:
+            plays_by_client[score.client_type] = max(
+                score.play_count, plays_by_client.get(score.client_type, 0),
+            )
     all_scores = _filter_play_count_only_history_rows(all_scores)
 
     # 5. Pick best representative per client
@@ -655,13 +658,16 @@ async def get_fumen_row_detail(
     # 6. Build records
     records: list[RowDetailRecord] = []
     for s in representatives:
-        records.append(_build_fumen_row_detail_record(s, notes_total, fumen_keymode))
+        record = _build_fumen_row_detail_record(s, notes_total, fumen_keymode)
+        record.play_count = plays_by_client.get(s.client_type)
+        records.append(record)
 
     return FumenRowDetailResponse(
         fumen_id=str(fumen_id),
         keymode=fumen_keymode,
         detail_basis="best_exscore_per_client",
         records=records,
+        play_count=max(plays_by_client.values(), default=None),
     )
 
 
@@ -683,7 +689,6 @@ async def get_score_for_song(
             UserScore.user_id == current_user.id,
             UserScore.fumen_sha256 == fumen_sha256,
             UserScore.fumen_hash_others.is_(None),
-            eligible_score(UserScore),
         )
         .order_by(UserScore.recorded_at.desc().nullslast())
     )

@@ -26,7 +26,7 @@ from app.services.ranking_config import (
     TableRankingConfig,
     get_effective_dans,
 )
-from app.utils.client_types import judgment_family, score_eligibility_sql
+from app.utils.client_types import judgment_family
 
 # ── Clear-type integer → lamp name ───────────────────────────────────────────
 # LR2 and Beatoraja share the same clear_type integer encoding.
@@ -408,7 +408,6 @@ async def compute_ranking_history_for_user(
                 COALESCE(us.recorded_at, us.synced_at) AS effective_ts
             FROM user_scores us
             WHERE us.user_id = :user_id
-              AND ({score_eligibility_sql()})
               AND us.fumen_hash_others IS NULL
               AND us.fumen_id IN (
                   SELECT fte.fumen_id
@@ -571,7 +570,6 @@ async def bulk_query_best_scores(
                 FROM user_scores us
                 JOIN users u ON u.id = us.user_id
                 WHERE us.fumen_hash_others IS NULL
-                  AND ({score_eligibility_sql()})
                   {user_filter}
                   AND us.fumen_id IN (SELECT fumen_id FROM target_fumens)
             ),
@@ -673,7 +671,6 @@ async def load_dan_clearance_inputs(user_id: uuid.UUID, db: AsyncSession) -> Dan
             SELECT fumen_hash_others, clear_type
             FROM user_scores us
             WHERE user_id = :user_id
-              AND ({score_eligibility_sql()})
               AND fumen_hash_others IS NOT NULL
         """),
         {"user_id": str(user_id)},
@@ -827,7 +824,6 @@ async def check_dan_clearance(
                 SELECT client_type, clear_type, options
                 FROM user_scores us
                 WHERE user_id = :user_id
-                  AND ({score_eligibility_sql()})
                   AND ({' OR '.join(conditions)})
                   {date_clause}
             """),
@@ -1022,7 +1018,6 @@ async def batch_check_dan_clearance(
             SELECT user_id, client_type, fumen_hash_others, MAX(clear_type) AS best_clear
             FROM user_scores us
             WHERE user_id = ANY(:user_ids)
-              AND ({score_eligibility_sql()})
               AND fumen_hash_others IS NOT NULL
             GROUP BY user_id, client_type, fumen_hash_others
         """),
