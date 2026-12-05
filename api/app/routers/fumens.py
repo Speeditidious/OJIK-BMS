@@ -217,14 +217,15 @@ def _build_score_agg_subquery(user_id: _uuid.UUID) -> Any:
         UserScore.user_id == user_id,
         score_matches_fumen(),
     )
+    linked = UserScore.fumen_id == Fumen.fumen_id
     return (
         select(
             Fumen.fumen_id.label("fumen_id"),
-            func.max(display_clear).label("best_clear_type"),
-            func.max(UserScore.exscore).label("best_exscore"),
-            func.min(UserScore.min_bp).label("best_min_bp"),
-            func.max(UserScore.rate).label("best_rate"),
-            func.max(rank_order).label("rank_order"),
+            func.max(display_clear).filter(linked).label("best_clear_type"),
+            func.max(UserScore.exscore).filter(linked).label("best_exscore"),
+            func.min(UserScore.min_bp).filter(linked).label("best_min_bp"),
+            func.max(UserScore.rate).filter(linked).label("best_rate"),
+            func.max(rank_order).filter(linked).label("rank_order"),
             func.max(UserScore.play_count).label("total_plays"),
         )
         .select_from(Fumen)

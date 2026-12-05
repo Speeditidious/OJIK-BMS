@@ -987,10 +987,10 @@ enum CapabilityLookup {
     /// The server answered; its version and switch are authoritative.
     Known(SyncCapabilities),
     /// The server has no capability endpoint (HTTP 404): an old server, so
-    /// uploads stay exactly as before (BMZ keeps its own scoped checkpoint).
+    /// legacy chart uploads can proceed without cache approvals.
     Legacy,
     /// Failure or deadline: the replay version is unknown, so every selected
-    /// upload cache, including the BMZ checkpoint, is bypassed (play data only).
+    /// upload cache is bypassed (play data only).
     Unknown,
 }
 

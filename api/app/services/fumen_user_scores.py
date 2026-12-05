@@ -106,13 +106,18 @@ async def fetch_user_score_map(
     notes_map: dict[FumenKey, int | None] = {f.fumen_id: f.notes_total for f in fumens}
 
     per_fumen_client: dict[FumenKey, dict[str, dict[str, Any]]] = {}
+    plays_by_chart: dict[FumenKey, int] = {}
     for key, s in score_rows_result.all():
         per_client = per_fumen_client.setdefault(key, {})
+        if s.play_count is not None:
+            plays_by_chart[key] = max(s.play_count, plays_by_chart.get(key, s.play_count))
+        if s.fumen_id != key:
+            continue
         ct = s.client_type
         if ct not in per_client:
             per_client[ct] = {
                 "clear_type": None, "exscore": None, "rate": None,
-                "rank": None, "min_bp": None, "options": None, "play_count": None,
+                "rank": None, "min_bp": None, "options": None,
             }
         entry = per_client[ct]
         if s.clear_type is not None and (entry["clear_type"] is None or s.clear_type > entry["clear_type"]):
@@ -124,14 +129,12 @@ async def fetch_user_score_map(
             entry["rank"] = s.rank
         if s.min_bp is not None and (entry["min_bp"] is None or s.min_bp < entry["min_bp"]):
             entry["min_bp"] = s.min_bp
-        if s.play_count is not None:
-            entry["play_count"] = max(entry["play_count"] or 0, s.play_count)
 
     score_map: dict[FumenKey, TableFumenScore] = {}
     for key, per_client in per_fumen_client.items():
         raw: dict[str, Any] = {
             "clear_type": None, "exscore": None, "rate": None, "rank": None,
-            "min_bp": None, "options": None, "best_client_type": None, "play_count": None,
+            "min_bp": None, "options": None, "best_client_type": None,
         }
         for ct, entry in per_client.items():
             client_label = CLIENT_LABEL.get(ct, ct.upper())
@@ -145,8 +148,6 @@ async def fetch_user_score_map(
                 raw["rank"] = entry["rank"]
             if entry["min_bp"] is not None and (raw["min_bp"] is None or entry["min_bp"] < raw["min_bp"]):
                 raw["min_bp"] = entry["min_bp"]
-            if entry["play_count"] is not None:
-                raw["play_count"] = max(raw["play_count"] or 0, entry["play_count"])
             _ = client_label  # used implicitly via raw["best_client_type"]
 
         source_client, source_client_detail = aggregate_source_client(
@@ -180,7 +181,7 @@ async def fetch_user_score_map(
             source_client_detail=source_client_detail,
             options=raw["options"],
             client_type=raw["best_client_type"],
-            play_count=raw["play_count"],
+            play_count=plays_by_chart.get(key),
         )
 
     return score_map

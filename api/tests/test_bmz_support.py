@@ -112,11 +112,11 @@ async def test_goal_default_resolves_bmz_to_a_score_rule():
     assert await _resolve_default_client_type('test', db) == 'bmz_lr2oraja'
 
 
-def test_course_row_details_include_bmz_ln_policy():
-    """Expanded course records expose the same LN policy field as song records."""
+def test_course_row_detail_keeps_legacy_shape():
+    """The course detail payload does not include chart-only LN metadata."""
     from app.routers.scores import CourseRowDetailRecord
-    record = CourseRowDetailRecord(score_id='test',client_type='bmz_lr2oraja',judgment_detail=None,option_label='RANDOM',long_note_mode='CN')
-    assert record.long_note_mode == 'CN'
+
+    assert "long_note_mode" not in CourseRowDetailRecord.model_fields
 
 
 @pytest.mark.parametrize('tied', [False, True])

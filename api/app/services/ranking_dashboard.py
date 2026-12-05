@@ -897,21 +897,6 @@ async def _query_table_score_history(
     until_date: date,
     include_metadata: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Return `(targets, score_rows)` ordered for the rating-update sweep.
-
-    Every state appears at the time it was known, up to ``until_date``.
-    """
-    targets, rows = await _fetch_table_score_rows(user_id, table_cfg, db, until_date, include_metadata)
-    return targets, rows
-
-
-async def _fetch_table_score_rows(
-    user_id: uuid.UUID,
-    table_cfg: TableRankingConfig,
-    db: AsyncSession,
-    until_date: date,
-    include_metadata: bool = True,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return targets and the stored rows played up to ``until_date``."""
     target_fumen_params = inspect.signature(query_target_fumen_details).parameters
     if "include_metadata" in target_fumen_params:
@@ -1341,8 +1326,6 @@ async def _compute_rating_update_sweep(
             if effective_ts is None or effective_ts.date() != current_date:
                 break
 
-            key = _canonical_key(row["fumen_sha256"], row["fumen_md5"], sha256_to_md5, md5_to_sha256)
-            previous_value = current_values.get(key, 0.0)
             canonical, changed = _apply_history_row(
                 row,
                 targets_by_key,

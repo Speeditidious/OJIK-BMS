@@ -358,7 +358,6 @@ class CourseRowDetailRecord(BaseModel):
     client_type: str
     judgment_detail: dict | None
     option_label: str | None
-    long_note_mode: str | None = None
 
 
 class CourseStage(BaseModel):
@@ -425,7 +424,6 @@ async def get_course_row_detail(
             client_type=score.client_type,
             judgment_detail=normalize_judgments(score.client_type, score.judgments),
             option_label=course_option_label(score.client_type, score.options),
-            long_note_mode=long_note_mode_label(score.client_type, score.options),
         )
         for score in representatives
     ]
