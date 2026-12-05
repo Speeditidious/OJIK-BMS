@@ -23,7 +23,7 @@ import { songHref } from "@/lib/song-href";
 import { formatTableLevelWithSymbolForDisplay } from "@/lib/table-level-display";
 import { cn } from "@/lib/utils";
 import { shouldToggleFumenRow } from "@/lib/fumen-row-toggle-core.mjs";
-import { envSortIndex, sourceBadgeInfo } from "@/lib/client-types";
+import { compareEnvLabels, sourceBadgeInfo } from "@/lib/client-types";
 
 const ROW_HEIGHT = 44;
 const MAX_TABLE_HEIGHT = 420;
@@ -239,11 +239,10 @@ function compareEntries(
       sortDir,
     );
   } else if (sortBy === "env") {
-    // Mirrors the server env order: LR2 -> Beatoraja -> MIX -> BMZ -> empty.
-    const leftEnv = envLabelFromEntry(left);
-    const rightEnv = envLabelFromEntry(right);
-    result = compareSortNumber(envSortIndex(leftEnv), envSortIndex(rightEnv), sortDir);
-    if (result === 0) result = compareSortString(leftEnv, rightEnv, sortDir);
+    // Legacy labels keep the pre-BMZ collator order; BMZ labels sort after them.
+    result = compareSortValue(envLabelFromEntry(left), envLabelFromEntry(right), sortDir, (a, b) =>
+      compareEnvLabels(String(a), String(b), (x, y) => TITLE_COLLATOR.compare(x, y)),
+    );
   } else if (sortBy === "recorded_at") {
     result = compareSortString(left.sort_recorded_at ?? left.recorded_at, right.sort_recorded_at ?? right.recorded_at, sortDir);
   }

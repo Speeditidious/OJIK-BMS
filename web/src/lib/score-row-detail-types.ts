@@ -57,8 +57,6 @@ export interface CourseRowDetailRecord {
   client_type: string;
   judgment_detail: JudgmentDetail | null;
   option_label: string | null;
-  /** Long-note mode label (LN / CN / HCN / HLN / AUTO …) provided by the server. */
-  long_note_mode?: string | null;
 }
 
 /** One ordered stage in a course. */

@@ -451,6 +451,7 @@ export const resources = {
           playersTooltip: "이 차분을 플레이한 유저 수",
           totalPlays: "플레이",
           totalPlaysTooltip: "총 플레이 횟수 (모든 유저 합산)",
+          personalPlays: "내 플레이",
         },
         rowDetail: { myPlays: "{{count}}회 플레이" },
         popular: {
@@ -1686,6 +1687,7 @@ export const resources = {
           playersTooltip: "Number of users who have played this chart",
           totalPlays: "Plays",
           totalPlaysTooltip: "Total play count across all users",
+          personalPlays: "My plays",
         },
         rowDetail: { myPlays: "{{count}} plays" },
         popular: {
@@ -2921,6 +2923,7 @@ export const resources = {
           playersTooltip: "この譜面をプレイしたユーザー数",
           totalPlays: "プレイ",
           totalPlaysTooltip: "全ユーザーの合計プレイ回数",
+          personalPlays: "自分のプレイ",
         },
         rowDetail: { myPlays: "{{count}}回プレイ" },
         popular: {

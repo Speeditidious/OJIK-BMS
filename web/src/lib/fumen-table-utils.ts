@@ -1,6 +1,5 @@
 import type { ClipboardEvent } from "react";
 import * as XLSX from "xlsx";
-import { bmzArrangementLabel, isBmzClient } from "@/lib/client-types";
 
 export const CLEAR_ROW_CLASS: Record<number, string> = {
   0: "clear-row-0",
@@ -70,7 +69,6 @@ export function parseArrangement(
     if (typeof option !== "number") return null;
     return BEA_ARRANGEMENT_NAMES[option] ?? null;
   }
-  if (isBmzClient(clientType)) return bmzArrangementLabel(options);
   return null;
 }
 

@@ -95,3 +95,23 @@ test("shared selector keeps a BMZ driver button and never emits the family value
   assert.doesNotMatch(src, /onChange\(\s*"bmz"\s*\)/);
   assert.match(read("components/ranking/RatingCalculatorDialog.tsx"), /defaultBmzRule=\{isBmzRule\(preferredClientType\)/);
 });
+
+test("song list keeps global total plays and adds a personal play-count column", () => {
+  const src = read("components/songs/SongListTable.tsx");
+  assert.match(src, /col="plays"/);
+  assert.match(src, /col="personal_plays"/);
+  assert.match(src, /item\.user_score\?\.play_count/);
+  assert.match(src, /songs\.columns\.personalPlays/);
+  assert.match(src, /isLoggedIn \? 16 : 10/);
+  for (const lang of ["ko", "en", "ja"]) {
+    assert.equal(typeof resources[lang].translation.songs.columns.personalPlays, "string", lang);
+  }
+});
+
+test("env sorts use the legacy-preserving comparator", () => {
+  for (const file of ["components/tables/TableDetail.tsx", "components/dashboard/ScoreUpdates.tsx", "components/ranking/ContributionTable.tsx"]) {
+    const src = read(file);
+    assert.match(src, /compareEnvLabels/, file);
+    assert.doesNotMatch(src, /envSortIndex/, file);
+  }
+});

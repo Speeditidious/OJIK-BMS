@@ -16,19 +16,19 @@ import { clearText } from "@/components/dashboard/RecentActivity";
 import { songHref } from "@/lib/song-href";
 import { shouldToggleFumenRow } from "@/lib/fumen-row-toggle-core.mjs";
 import { FumenRowDetail } from "@/components/fumen/FumenRowDetail";
-import type { FumenListItem, FumenSearchField } from "@/types";
+import type { FumenListItem, FumenSortKey } from "@/types";
 
 export interface SongListTableProps {
   items: FumenListItem[];
   isLoggedIn: boolean;
   isLoading?: boolean;
   tableSymbolMap: Record<string, string>;
-  sortKey?: string;
+  sortKey?: FumenSortKey;
   sortDir?: "asc" | "desc";
-  onSort?: (sortKey: FumenSearchField | "level" | "players", sortDir: "asc" | "desc") => void;
+  onSort?: (sortKey: FumenSortKey, sortDir: "asc" | "desc") => void;
 }
 
-function SortIcon({ col, sortKey, sortDir }: { col: string; sortKey?: string; sortDir?: "asc" | "desc" }) {
+function SortIcon({ col, sortKey, sortDir }: { col: FumenSortKey; sortKey?: FumenSortKey; sortDir?: "asc" | "desc" }) {
   if (sortKey !== col) return <span className="ml-0.5 text-muted-foreground/35">⇅</span>;
   return <span className="ml-0.5">{sortDir === "asc" ? "↑" : "↓"}</span>;
 }
@@ -36,14 +36,14 @@ function SortIcon({ col, sortKey, sortDir }: { col: string; sortKey?: string; so
 function Th({
   col, label, sortKey, sortDir, onSort, className, tooltip,
 }: {
-  col: string; label: string; sortKey?: string; sortDir?: "asc" | "desc";
-  onSort?: (k: FumenSearchField | "level" | "players", d: "asc" | "desc") => void; className?: string;
+  col: FumenSortKey; label: string; sortKey?: FumenSortKey; sortDir?: "asc" | "desc";
+  onSort?: (k: FumenSortKey, d: "asc" | "desc") => void; className?: string;
   tooltip?: string;
 }) {
   function handleClick() {
     if (!onSort) return;
     const nextDir = sortKey === col && sortDir === "asc" ? "desc" : "asc";
-    onSort(col as FumenSearchField | "level" | "players", nextDir);
+    onSort(col, nextDir);
   }
   return (
     <th
@@ -150,6 +150,7 @@ const SongRow = memo(function SongRow({ item, index, tableSymbolMap, isLoggedIn,
             <td className="px-2 align-middle text-label">{s?.rate != null ? formatRatePercent(s.rate) : <span className="row-muted">—</span>}</td>
             <td className="px-2 align-middle text-label">{s?.rank ?? <span className="row-muted">—</span>}</td>
             <td className="px-2 align-middle text-label">{s?.best_exscore ?? <span className="row-muted">—</span>}</td>
+            <td className="px-2 align-middle text-label tabular-nums">{item.user_score?.play_count != null ? item.user_score.play_count.toLocaleString() : <span className="row-muted">—</span>}</td>
           </>
         )}
 
@@ -300,7 +301,7 @@ export function SongListTable({
   const paddingBottom = virtualItems.length > 0
     ? rowVirtualizer.getTotalSize() - virtualItems[virtualItems.length - 1].end
     : 0;
-  const colCount = isLoggedIn ? 15 : 10;
+  const colCount = isLoggedIn ? 16 : 10;
 
   if (isLoading && items.length === 0) {
     return (
@@ -337,6 +338,7 @@ export function SongListTable({
                   <col style={{ width: 68 }} />
                   <col style={{ width: 56 }} />
                   <col style={{ width: 62 }} />
+                  <col style={{ width: 56 }} />
                 </>
               )}
               <col style={{ width: 68 }} />
@@ -360,7 +362,8 @@ export function SongListTable({
                     <Th col="rate" label={t("songs.columns.rate")} sortKey={sortKey} sortDir={sortDir} onSort={onSort} />
                     <Th col="rank" label={t("songs.columns.rank")} sortKey={sortKey} sortDir={sortDir} onSort={onSort} />
                     <Th col="score" label={t("songs.columns.score")} sortKey={sortKey} sortDir={sortDir} onSort={onSort} />
-</>
+                    <Th col="personal_plays" label={t("songs.columns.personalPlays")} sortKey={sortKey} sortDir={sortDir} onSort={onSort} />
+                  </>
                 )}
                 <Th col="bpm" label="BPM" sortKey={sortKey} sortDir={sortDir} onSort={onSort} />
                 <Th col="notes" label={t("songs.columns.notes")} sortKey={sortKey} sortDir={sortDir} onSort={onSort} />
