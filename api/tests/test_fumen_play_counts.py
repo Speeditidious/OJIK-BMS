@@ -50,7 +50,6 @@ async def test_chart_count_uses_max_cumulative_history_across_drivers(count_sess
                 id=uuid.uuid4(), user_id=user_id, fumen_id=fumen.fumen_id,
                 client_type=client_type, fumen_sha256=None if client_type == "lr2" else fumen.sha256,
                 fumen_md5=fumen.md5, play_count=count,
-                options={"source_kinds": ["Local"]} if client_type.startswith("bmz_") else {},
                 recorded_at=datetime(2026, 11, day, tzinfo=UTC),
                 synced_at=datetime(2026, 11, 23, tzinfo=UTC),
             ))

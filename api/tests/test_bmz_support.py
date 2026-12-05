@@ -46,21 +46,10 @@ def test_bmz_filter_cannot_match_unrelated_client_names():
     assert stats_client_type('beatoraja') == 'beatoraja'
 
 
-@pytest.mark.parametrize('policy,label', [('ForceLn','LN'),('ForceCn','CN'),('ForceHcn','HCN'),('ForceHln','HLN'),('AutoLn','AUTO LN'),('AutoCn','AUTO CN'),('AutoHcn','AUTO HCN')])
-def test_bmz_long_note_mode(policy, label):
-    """BMZ stores its LN policy directly instead of Beatoraja mode integers."""
-    assert long_note_mode_label('bmz_lr2oraja', {'ln_policy':policy}) == label
-
-
-def test_bmz_arrangement_requires_recognized_seed_scheme():
-    """Unrecognized BMZ seeds must not display invented reconstructed lanes."""
-    opts = {'arrange':'Random', 'random_seed':1234, 'seed_scheme':'future'}
-    result = decode_arrangement('bmz_lr2oraja', opts, 7)
-    assert result['option_label'] == 'RANDOM'
-    assert not result['lane_groups']
-    opts['seed_scheme'] = 'beatoraja_24bit_v1'
-    assert len(decode_arrangement('bmz_lr2oraja', opts, 7)['lane_groups'][0]['lanes']) == 7
-    assert decode_arrangement('bmz_lr2oraja', {'arrange':'FRandom'}, 7)['option_label'] == 'FRANDOM'
+def test_bmz_snapshots_have_no_arrangement_or_ln_metadata():
+    """A daily snapshot does not represent a chosen arrangement or LN policy."""
+    assert long_note_mode_label("bmz_lr2oraja", None) is None
+    assert decode_arrangement("bmz_lr2oraja", None, 7)["lane_groups"] is None
 
 
 def test_bmz_courses_match_sha256_sequences():

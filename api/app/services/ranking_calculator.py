@@ -26,7 +26,6 @@ from app.services.ranking_config import (
     TableRankingConfig,
     get_effective_dans,
 )
-from app.utils.bmz_events import end_of_day, expand_bmz_history_rows, state_before
 from app.utils.client_types import judgment_family, score_eligibility_sql
 
 # ── Clear-type integer → lamp name ───────────────────────────────────────────
@@ -416,13 +415,13 @@ async def compute_ranking_history_for_user(
                   FROM fumen_table_entries fte
                   WHERE fte.table_id = :table_id
               )
-            ORDER BY effective_ts ASC NULLS LAST, COALESCE((us.options->>'bmz_event_order')::bigint, 0), us.id
+            ORDER BY effective_ts ASC NULLS LAST, us.id
         """),
         {"user_id": str(user_id), "table_id": str(table_cfg.table_id)},
     )
     raw_rows = [
         {**row, "effective_date": row["effective_ts"].date() if row["effective_ts"] else None}
-        for row in expand_bmz_history_rows([dict(row) for row in result.mappings().all()])
+        for row in [dict(row) for row in result.mappings().all()]
     ]
 
     # 3. Group rows by effective_date
@@ -567,7 +566,6 @@ async def bulk_query_best_scores(
                     ROW_NUMBER() OVER (
                         PARTITION BY us.user_id, us.fumen_id, us.client_type
                         ORDER BY COALESCE(us.recorded_at, us.synced_at) DESC,
-                                 COALESCE((us.options->>'bmz_event_order')::bigint, 0) DESC,
                                  us.synced_at DESC
                     ) AS rn
                 FROM user_scores us
@@ -837,8 +835,6 @@ async def check_dan_clearance(
         )
         # A historical check must not use a lamp learned after the cutoff.
         rows = [SimpleNamespace(**row) for row in score_result.mappings().all()]
-        if as_of is not None:
-            rows = [state_before(row, end_of_day(as_of)) for row in rows]
         best_clear = max((row.clear_type for row in rows if row.clear_type is not None), default=None)
         if best_clear is not None and best_clear >= 2:
             cleared_dans.append(dan.dan_title)

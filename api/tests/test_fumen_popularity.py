@@ -624,15 +624,15 @@ async def test_rebuild_popularity_window_keeps_play_count_leaders_outside_player
 
 
 @pytest.mark.asyncio
-async def test_bmz_popularity_ignores_rows_declaring_imported_plays(db_session: AsyncSession):
-    """Native rows count as stored; rows with accumulated imports are never read."""
+async def test_bmz_popularity_uses_cumulative_snapshots(db_session: AsyncSession):
+    """The window uses the difference between cumulative chart snapshots."""
     fumen_id = _fid()
     user_id = _fid()
     now = datetime.now(UTC)
     db_session.add(Fumen(fumen_id=fumen_id, sha256='d'*64, title='BMZ'))
     await db_session.flush()
-    for days, count, options in [(8, 5, {}), (2, 105, {'imported_play_count': 100}), (0, 6, {})]:
-        db_session.add(UserScore(id=_fid(), user_id=user_id, client_type='bmz_lr2oraja', fumen_id=fumen_id, play_count=count, options={'source_kinds': ['Local'], **options}, synced_at=now-timedelta(days=days)))
+    for days, count in [(8, 5), (0, 6)]:
+        db_session.add(UserScore(id=_fid(), user_id=user_id, client_type='bmz_lr2oraja', fumen_id=fumen_id, play_count=count, synced_at=now-timedelta(days=days)))
     db_session.add(UserScore(id=_fid(), user_id=user_id, client_type='bmz_lr2oraja', fumen_id=fumen_id, play_count=5000, options={'history_only':True}, synced_at=now))
     await db_session.flush()
     await refresh_popularity_window_for_fumens(db_session, 'weekly', [fumen_id])
@@ -645,13 +645,13 @@ async def test_bmz_popularity_ignores_rows_declaring_imported_plays(db_session: 
 
 
 @pytest.mark.asyncio
-async def test_bmz_import_only_does_not_count_as_a_popularity_player(db_session: AsyncSession):
-    """Import-only BMZ records add neither plays nor players to popularity."""
+async def test_bmz_without_plays_does_not_count_as_a_popularity_player(db_session: AsyncSession):
+    """An empty BMZ snapshot adds neither plays nor players to popularity."""
     fumen_id = _fid()
     db_session.add(Fumen(fumen_id=fumen_id, sha256='e' * 64, title='Imported only'))
     db_session.add(UserScore(
         id=_fid(), user_id=_fid(), client_type='bmz_lr2oraja', fumen_id=fumen_id,
-        play_count=100, options={'imported_play_count': 100}, synced_at=datetime.now(UTC),
+        play_count=0, synced_at=datetime.now(UTC),
     ))
     await db_session.flush()
     await mark_fumens_dirty(db_session, [fumen_id])
@@ -671,8 +671,8 @@ async def test_history_only_course_does_not_move_first_clear(db_session, monkeyp
     monkeypatch.setattr(analysis, '_resolve_target_user', AsyncMock(return_value=user))
     course_hash = 'a'*64
     db_session.add_all([
-        UserScore(id=uuid.uuid4(), user_id=user.id, client_type='bmz_lr2oraja', fumen_hash_others=course_hash, clear_type=5, options={'source_kinds':['Local']}, recorded_at=datetime(2026,11,10,tzinfo=UTC), synced_at=datetime.now(UTC)),
-        UserScore(id=uuid.uuid4(), user_id=user.id, client_type='bmz_lr2oraja', fumen_hash_others=course_hash, clear_type=3, options={'history_only':True,'source_kinds':['Lr2']}, recorded_at=datetime(2026,11,5,tzinfo=UTC), synced_at=datetime.now(UTC)),
+        UserScore(id=uuid.uuid4(), user_id=user.id, client_type='bmz_lr2oraja', fumen_hash_others=course_hash, clear_type=5, recorded_at=datetime(2026,11,10,tzinfo=UTC), synced_at=datetime.now(UTC)),
+        UserScore(id=uuid.uuid4(), user_id=user.id, client_type='bmz_lr2oraja', fumen_hash_others=course_hash, clear_type=3, options={'history_only':True}, recorded_at=datetime(2026,11,5,tzinfo=UTC), synced_at=datetime.now(UTC)),
     ])
     await db_session.flush()
     real_execute = db_session.execute

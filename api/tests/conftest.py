@@ -19,8 +19,7 @@ from app.models.base import Base
 @pytest.fixture(autouse=True)
 def isolate_postgres_recalc_from_legacy_sqlite_fixtures(request, monkeypatch):
     """Keep score-specific SQLite fixtures separate from PostgreSQL generation tests."""
-    sqlite_modules = {"test_bmz_import_events.py", "test_bmz_markerless.py", "test_bmz_parity.py",
-                      "test_bmz_support.py", "test_sync_goal_achievement.py"}
+    sqlite_modules = {"test_bmz_support.py", "test_sync_goal_achievement.py"}
     if request.path.name not in sqlite_modules:
         return
     from app.routers import sync

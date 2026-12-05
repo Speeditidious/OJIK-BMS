@@ -40,7 +40,6 @@ from app.services.level_display_preferences import (
     resolve_visible_table_ids,
 )
 from app.services.ranking_content import record_fumen_tables, record_hash_tables
-from app.services.score_row_detail import _BMZ_ARRANGEMENT_LABELS
 from app.utils.client_types import (
     FUMEN_DETAIL_CLIENT_TYPES,
     eligible_score,
@@ -349,9 +348,6 @@ def _build_field_condition(
                 UserScore.client_type == "beatoraja",
                 sa.cast(UserScore.options["option"].astext, sa.Integer) == idx,
             ))
-        bmz_names = [name for name, label in _BMZ_ARRANGEMENT_LABELS.items() if label == arr_name]
-        if bmz_names:
-            sub_conds.append(and_(score_client_filter(UserScore.client_type, "bmz"), UserScore.options["arrange"].astext.in_(bmz_names)))
         if not sub_conds:
             return None
         return _score_exists_cond(user.id, or_(*sub_conds))

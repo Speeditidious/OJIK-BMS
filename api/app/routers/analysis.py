@@ -52,24 +52,11 @@ from app.services.table_level_order import (
 from app.services.table_level_order import (
     split_table_level_order as _split_table_level_order,
 )
-from app.utils.bmz_events import (
-    baseline_score,
-    bmz_baseline_sql,
-    bmz_event_metric_sql,
-    bmz_play_state_sql,
-    end_of_day,
-    event_score,
-    has_bmz_play_state,
-    state_before,
-)
 from app.utils.client_types import (
-    bmz_imported_event_sql,
-    bmz_lr2_import_sql,
     eligible_score,
+    effective_score_time,
     judgment_family,
     score_client_filter,
-    score_event_order_sql,
-    score_event_sort_key,
     stats_client_type,
 )
 from app.utils.course_notes import course_notes_total
@@ -210,7 +197,6 @@ def _initial_sync_exclusion_filters(user: User) -> list:
             conditions.append(
                 or_(
                     not_(score_client_filter(UserScore.client_type, client_type)),
-                    not_(bmz_lr2_import_sql(UserScore.options)) if client_type == "bmz" else False,
                     UserScore.synced_at > cutoff,
                 )
             )
@@ -233,10 +219,20 @@ def _find_prev_row(
     target: UserScore,
     rows_map: dict[tuple, list],
 ) -> "UserScore | None":
-    """Return the prior state of the same fumen+client that target is compared with."""
-    if has_bmz_play_state(target.client_type, target.options):
-        return baseline_score(target)
-    return _find_earlier_row(target, rows_map)
+    """Return the row immediately before target in timeline for the same fumen+client."""
+    hash_key = target.fumen_sha256 or target.fumen_md5
+    key = (hash_key, target.client_type)
+    target_ts = target.recorded_at or target.synced_at
+    if not target_ts:
+        return None
+    prev = None
+    for r in rows_map.get(key, []):
+        if r.id == target.id:
+            continue
+        r_ts = r.recorded_at or r.synced_at
+        if r_ts and r_ts < target_ts:
+            prev = r
+    return prev
 
 
 def _find_earlier_row(
@@ -248,13 +244,13 @@ def _find_earlier_row(
     key = (hash_key, target.client_type)
     if not (target.recorded_at or target.synced_at):
         return None
-    target_ts = score_event_sort_key(target.recorded_at, target.synced_at, target.options)
+    target_ts = effective_score_time(target.recorded_at, target.synced_at)
     prev = None
     for r in rows_map.get(key, []):
         if r.id == target.id:
             continue
-        r_ts = score_event_sort_key(r.recorded_at, r.synced_at, r.options)
-        if r_ts < target_ts and (prev is None or r_ts > score_event_sort_key(prev.recorded_at, prev.synced_at, prev.options)):
+        r_ts = effective_score_time(r.recorded_at, r.synced_at)
+        if r_ts < target_ts and (prev is None or r_ts > effective_score_time(prev.recorded_at, prev.synced_at)):
             prev = r
     return prev
 
@@ -273,10 +269,19 @@ def _find_course_prev_row(
     target: UserScore,
     rows_map: dict[tuple, list],
 ) -> "UserScore | None":
-    """Return the prior state of the same course (fumen_hash_others) + client."""
-    if has_bmz_play_state(target.client_type, target.options):
-        return baseline_score(target)
-    return _find_earlier_course_row(target, rows_map)
+    """Return the row immediately before target for the same course (fumen_hash_others) + client."""
+    key = (target.fumen_hash_others, target.client_type)
+    target_ts = target.recorded_at or target.synced_at
+    if not target_ts:
+        return None
+    prev = None
+    for r in rows_map.get(key, []):
+        if r.id == target.id:
+            continue
+        r_ts = r.recorded_at or r.synced_at
+        if r_ts and r_ts < target_ts:
+            prev = r
+    return prev
 
 
 def _find_earlier_course_row(
@@ -287,13 +292,13 @@ def _find_earlier_course_row(
     key = (target.fumen_hash_others, target.client_type)
     if not (target.recorded_at or target.synced_at):
         return None
-    target_ts = score_event_sort_key(target.recorded_at, target.synced_at, target.options)
+    target_ts = effective_score_time(target.recorded_at, target.synced_at)
     prev = None
     for r in rows_map.get(key, []):
         if r.id == target.id:
             continue
-        r_ts = score_event_sort_key(r.recorded_at, r.synced_at, r.options)
-        if r_ts < target_ts and (prev is None or r_ts > score_event_sort_key(prev.recorded_at, prev.synced_at, prev.options)):
+        r_ts = effective_score_time(r.recorded_at, r.synced_at)
+        if r_ts < target_ts and (prev is None or r_ts > effective_score_time(prev.recorded_at, prev.synced_at)):
             prev = r
     return prev
 
@@ -560,15 +565,15 @@ def _build_activity_subquery(user: User, client_type: str | None = None):
 
     Aggregation rules:
     - Courses (fumen_hash_others) are included.
-    - LR2 and Beatoraja retain their shared comparison timeline. Each BMZ rule
-      compares against the accepted state embedded in its rows, if recorded.
-    - First-play numbering and per-day chart counting stay unified across clients.
-    - rn_in_day prioritizes actual native improvements, then newest event order,
-      so a later import/native tie cannot hide an earlier native improvement.
+    - client_type is excluded from the partition key → LR2 and Beatoraja records
+      for the same fumen are treated as one item (unified basis).
+    - rn_in_day: row_number descending within (user, hash, day); rn_in_day == 1
+      selects the single latest record per item per day, preventing double-counting
+      when the same fumen is played multiple times on the same day.
 
     Returns a subquery with columns:
         day (DATE), synced_at, client_type,
-        clear_type, exscore, min_bp, max_combo (as of the play),
+        clear_type, exscore, min_bp, max_combo,
         prev_ct, prev_ex, prev_bp, prev_mc, rn, rn_in_day
     """
     effective_ts = func.coalesce(UserScore.recorded_at, UserScore.synced_at)
@@ -579,64 +584,43 @@ def _build_activity_subquery(user: User, client_type: str | None = None):
     )
     # Unified window: no client_type — LR2/Beatoraja share the same timeline
     window_spec = dict(
-        partition_by=[UserScore.user_id, hash_col],
-        order_by=[effective_ts, score_event_order_sql(UserScore.options)],
-    )
-    lag_window = dict(
         partition_by=[UserScore.user_id, hash_col, case((score_client_filter(UserScore.client_type, "bmz"), UserScore.client_type), else_="legacy")],
-        order_by=window_spec["order_by"],
+        order_by=[effective_ts],
+    )
+    # Day-level window: latest record per (item, day); desc order → rn_in_day=1 is newest
+    window_day = dict(
+        partition_by=[*window_spec["partition_by"], day_col],
+        order_by=[effective_ts.desc()],
     )
 
     inner_filters: list = [UserScore.user_id == user.id, _non_no_play_score_filter()]
     if client_type:
         inner_filters.append(score_client_filter(UserScore.client_type, client_type))
 
-    has_play_state = bmz_play_state_sql(UserScore.client_type, UserScore.options)
-
-    def as_of_play(column: Any, field: str) -> Any:
-        return bmz_event_metric_sql(UserScore.client_type, UserScore.options, column, field)
-
-    def previous(column: Any, field: str) -> Any:
-        return case(
-            (has_play_state, bmz_baseline_sql(UserScore.options, field)),
-            else_=func.lag(column).over(**lag_window),
-        )
-
-    timeline = (
+    return (
         select(
             day_col.label("day"),
-            hash_col.label("hash_key"),
-            effective_ts.label("effective_ts"),
             UserScore.synced_at,
             UserScore.client_type,
-            UserScore.options,
-            as_of_play(UserScore.clear_type, "clear_type").label("clear_type"),
-            as_of_play(UserScore.exscore, "exscore").label("exscore"),
-            as_of_play(UserScore.min_bp, "min_bp").label("min_bp"),
-            as_of_play(UserScore.max_combo, "max_combo").label("max_combo"),
-            previous(UserScore.clear_type, "clear_type").label("prev_ct"),
-            previous(UserScore.exscore, "exscore").label("prev_ex"),
-            previous(UserScore.min_bp, "min_bp").label("prev_bp"),
-            previous(UserScore.max_combo, "max_combo").label("prev_mc"),
+            UserScore.clear_type,
+            UserScore.exscore,
+            UserScore.min_bp,
+            UserScore.max_combo,
+            func.lag(UserScore.clear_type).over(**window_spec).label("prev_ct"),
+            func.lag(UserScore.exscore).over(**window_spec).label("prev_ex"),
+            func.lag(UserScore.min_bp).over(**window_spec).label("prev_bp"),
+            func.lag(UserScore.max_combo).over(**window_spec).label("prev_mc"),
             func.row_number().over(**window_spec).label("rn"),
+            func.row_number().over(**window_day).label("rn_in_day"),
         )
         .where(*inner_filters)
     ).subquery()
-    native_improvement = and_(
-        not_(bmz_imported_event_sql(timeline.c.client_type, timeline.c.options)),
-        _improvement_filter(timeline),
-    )
-    return select(*timeline.c, func.row_number().over(
-        partition_by=[timeline.c.hash_key, timeline.c.day],
-        order_by=[func.coalesce(native_improvement, False).desc(), timeline.c.effective_ts.desc(), score_event_order_sql(timeline.c.options).desc()],
-    ).label("rn_in_day")).subquery()
 
 
 def _improvement_filter(subq):
     """Return a SQLAlchemy expression that is True when the row improved at least one
     of the four tracked metrics compared with the immediately preceding state.
     First plays (rn == 1) are excluded — they are counted separately as new_plays.
-    An embedded BMZ baseline is not a played chart, so it does not change that.
     """
     return and_(
         subq.c.rn > 1,
@@ -661,7 +645,6 @@ def _initial_sync_exclusion_for_subq(user: User, subq) -> list:
             conditions.append(
                 or_(
                     not_(score_client_filter(subq.c.client_type, client_type)),
-                    not_(bmz_lr2_import_sql(subq.c.options)) if client_type == "bmz" else False,
                     subq.c.synced_at > cutoff,
                 )
             )
@@ -688,7 +671,7 @@ async def _get_daily_plays(
     )
     delta = func.greatest(0, h.playcount - func.coalesce(lag_pc, h.playcount))
 
-    filters: list = [h.user_id == user.id]
+    filters: list = [h.user_id == user.id, h.client_type != "bmz"]
     if client_type:
         filters.append(h.client_type == stats_client_type(client_type))
 
@@ -704,7 +687,44 @@ async def _get_daily_plays(
         .where(inner.c.day >= from_date, inner.c.day < until_date)
         .group_by(inner.c.day)
     )
-    return {str(r.day): int(r.plays or 0) for r in result.all()}
+    daily = {str(r.day): int(r.plays or 0) for r in result.all()}
+    if client_type is not None and stats_client_type(client_type) != "bmz":
+        return daily
+
+    bmz = await _get_bmz_daily_plays(user, client_type, from_date, until_date, db)
+    for day, count in bmz.items():
+        daily[day] = daily.get(day, 0) + count
+    return daily
+
+
+async def _get_bmz_daily_plays(user: User, client_type: str | None, from_date, until_date, db: AsyncSession) -> dict[str, int]:
+    """Return UTC play-date deltas from each BMZ chart and rule timeline."""
+    # BMZ counters are recorded by play date. Keep each rule/chart timeline
+    # independent and exclude course summaries since their stages already count.
+    score = UserScore
+    play_day = cast(func.timezone("UTC", score.recorded_at), Date)
+    preceding = func.lag(score.play_count, 1, 0).over(
+        partition_by=[score.client_type, score.fumen_sha256],
+        order_by=[score.recorded_at, score.id],
+    )
+    snapshots = select(
+        play_day.label("day"),
+        func.greatest(0, score.play_count - preceding).label("delta"),
+    ).where(
+        score.user_id == user.id,
+        score_client_filter(score.client_type, client_type or "bmz"),
+        score.fumen_sha256.is_not(None),
+        score.fumen_hash_others.is_(None),
+        score.recorded_at.is_not(None),
+        score.play_count.is_not(None),
+        eligible_score(score),
+    ).subquery()
+    result = await db.execute(
+        select(snapshots.c.day, func.sum(snapshots.c.delta).label("plays"))
+        .where(snapshots.c.day >= from_date, snapshots.c.day < until_date)
+        .group_by(snapshots.c.day)
+    )
+    return {str(row.day): int(row.plays or 0) for row in result.all()}
 
 
 async def _get_daily_goals_achieved(
@@ -854,7 +874,7 @@ async def _get_day_stats(
     )
     rows = result.all()
 
-    total_playcount = sum(int(r.delta_pc or 0) for r in rows)
+    total_playcount = sum(int(r.delta_pc or 0) for r in rows if r.client_type != "bmz")
     total_playtime = sum(int(r.delta_pt or 0) for r in rows)
     total_notes_hit = 0
     for r in rows:
@@ -873,7 +893,7 @@ async def _get_day_stats(
     # because delta_pt/delta_pc for that row is artificially 0 (COALESCE trick),
     # not a real "no change". Distinguish from genuine delta=0 (playtime unchanged).
     has_first_sync_row = any(r.prev_judgments is None for r in rows)
-    playcount_uncertain = has_first_sync_row
+    playcount_uncertain = any(r.prev_judgments is None and r.client_type != "bmz" for r in rows)
     playtime_uncertain = has_first_sync_row
     notes_hit_uncertain = has_first_sync_row
     uncertain_reason = "first_sync" if has_first_sync_row else None
@@ -898,6 +918,14 @@ async def _get_day_stats(
         unreliable_row.has_reliable_lr2
     )
 
+    bmz_plays = None
+    if client_type is None or stats_client_type(client_type) == "bmz":
+        # Match the calendar's played-day counts, while retaining the sync-day
+        # playtime and judgment deltas from the player statistics.
+        bmz_counts = await _get_bmz_daily_plays(user, client_type, target_date, next_date, db)
+        bmz_plays = bmz_counts.get(date_str)
+        total_playcount += bmz_plays or 0
+
     return {
         "playcount": total_playcount,
         "playcount_uncertain": playcount_uncertain,
@@ -908,7 +936,7 @@ async def _get_day_stats(
         "playtime_uncertain_reason": uncertain_reason,
         "notes_hit_uncertain": notes_hit_uncertain,
         "notes_hit_uncertain_reason": uncertain_reason,
-        "has_rows": bool(rows),
+        "has_rows": bool(rows) or bmz_plays is not None,
         "player_stats_unreliable": player_stats_unreliable,
         "player_stats_unreliable_reason": (
             "lr2_player_stats_self_inconsistent" if player_stats_unreliable else None
@@ -942,7 +970,6 @@ async def get_activity_heatmap(
     outer_filters = [
         subq.c.day >= start.date(),
         subq.c.day < end.date(),
-        not_(bmz_imported_event_sql(subq.c.client_type, subq.c.options)),
     ]
     outer_filters.extend(_initial_sync_exclusion_for_subq(target_user, subq))
 
@@ -1034,7 +1061,6 @@ async def get_activity_bar(
     outer_filters = [
         subq.c.day >= from_date,
         subq.c.day < until_date,
-        not_(bmz_imported_event_sql(subq.c.client_type, subq.c.options)),
     ]
     outer_filters.extend(_initial_sync_exclusion_for_subq(target_user, subq))
 
@@ -1366,10 +1392,10 @@ async def get_recent_updates(
     result = await db.execute(
         select(UserScore)
         .where(*recent_filter)
-        .order_by(effective_ts.desc(), score_event_order_sql(UserScore.options).desc())
+        .order_by(effective_ts.desc())
         .limit(effective_limit)
     )
-    entries = [event_score(row) for row in result.scalars().all()]
+    entries = result.scalars().all()
 
     # Collect hashes to look up song metadata (sha256 preferred, md5 as fallback for LR2)
     sha256s = [e.fumen_sha256 for e in entries if e.fumen_sha256]
@@ -1528,7 +1554,6 @@ async def get_recent_updates(
             )
             .where(
                 subq_day.c.day == target_date_obj,
-                not_(bmz_imported_event_sql(subq_day.c.client_type, subq_day.c.options)),
                 *excl_day,
             )
         )
@@ -1637,17 +1662,6 @@ async def get_recent_updates(
     }
 
 
-def _course_event_clear_type(model: Any) -> Any:
-    """Use actual modern BMZ clear evidence while preserving legacy row semantics."""
-    native_clear = model.options["bmz_native_best"]["clear_type"].as_integer()
-    has_native_evidence = or_(
-        model.options["bmz_event_order"].as_integer().is_not(None),
-        native_clear.is_not(None),
-    )
-    return case(
-        (and_(score_client_filter(model.client_type, "bmz"), has_native_evidence), native_clear),
-        else_=model.clear_type,
-    )
 
 
 @router.get("/course-activity")
@@ -1667,7 +1681,7 @@ async def get_course_activity(
     """
     target_user = await _resolve_target_user(user_id, current_user, db)
     effective_ts = func.coalesce(UserScore.recorded_at, UserScore.synced_at)
-    event_clear_type = _course_event_clear_type(UserScore)
+    event_clear_type = UserScore.clear_type
 
     # First native clear is independent of the cumulative lamp state.
     # Keep prior native clears in the check even when hidden by first-sync policy.
@@ -1679,9 +1693,9 @@ async def get_course_activity(
             earlier.user_id == target_user.id,
             earlier.fumen_hash_others == UserScore.fumen_hash_others,
             earlier.client_type == UserScore.client_type,
-            _course_event_clear_type(earlier) >= 3,
+            earlier.clear_type >= 3,
             eligible_score(earlier),
-            or_(earlier_effective_ts < effective_ts, and_(earlier_effective_ts == effective_ts, score_event_order_sql(earlier.options) < score_event_order_sql(UserScore.options))),
+            earlier_effective_ts < effective_ts,
         )
         .correlate(UserScore)
         .exists()
@@ -1714,7 +1728,7 @@ async def get_course_activity(
     result = await db.execute(
         select(UserScore, event_clear_type.label("event_clear_type"))
         .where(*filters)
-        .order_by(effective_ts.asc(), score_event_order_sql(UserScore.options).asc())
+        .order_by(effective_ts.asc())
     )
     rows = result.all()
 
@@ -1852,7 +1866,7 @@ async def get_score_trend(
         query = query.where(score_client_filter(UserScore.client_type, client_type))
 
     result = await db.execute(query)
-    histories = [event_score(row) for row in result.scalars().all()]
+    histories = result.scalars().all()
 
     trend = [
         {
@@ -2068,9 +2082,6 @@ async def get_table_clear_distribution(
         ).where(*score_filter)
     )
     score_rows = scores_result.all()
-    if as_of is not None:
-        # A lamp learned after the snapshot date must not appear in it.
-        score_rows = [state_before(row, end_of_day(as_of)) for row in score_rows]
 
     md5_to_sha256 = {
         fumen["md5"]: fumen["sha256"]
@@ -2263,32 +2274,9 @@ async def get_score_updates(
         .order_by(effective_ts.desc())
     )
     best_rows = best_result.scalars().all()
-    # BMZ days can contain several segments. Retain an earlier real
-    # improvement when a later segment only ties a best accepted in between.
-    bmz_days = []
-    for row in best_rows:
-        if not row.client_type or not row.client_type.startswith("bmz_"):
-            continue
-        timestamp = row.recorded_at or row.synced_at
-        if timestamp is None:
-            continue
-        start = timestamp.replace(hour=0, minute=0, second=0, microsecond=0)
-        identity = UserScore.fumen_hash_others == row.fumen_hash_others if row.fumen_hash_others else (
-            UserScore.fumen_sha256 == row.fumen_sha256 if row.fumen_sha256 else UserScore.fumen_md5 == row.fumen_md5
-        )
-        bmz_days.append(and_(UserScore.client_type == row.client_type, identity, effective_ts >= start, effective_ts < start + timedelta(days=1)))
-    if bmz_days:
-        segment_rows = await db.execute(select(UserScore).where(
-            UserScore.user_id == target_user.id, eligible_score(UserScore),
-            _non_no_play_score_filter(), or_(*bmz_days),
-        ))
-        by_id = {row.id: row for row in best_rows}
-        by_id.update({row.id: row for row in segment_rows.scalars().all()})
-        best_rows = sorted(by_id.values(), key=lambda row: score_event_sort_key(row.recorded_at, row.synced_at, row.options), reverse=True)
-
     # ── 2. Separate course records from fumen records ─────────────────────────
-    fumen_best = [event_score(r) for r in best_rows if r.fumen_hash_others is None]
-    course_best = [event_score(r) for r in best_rows if r.fumen_hash_others is not None]
+    fumen_best = [r for r in best_rows if r.fumen_hash_others is None]
+    course_best = [r for r in best_rows if r.fumen_hash_others is not None]
 
     # ── 3. Build hash sets for bulk lookups ───────────────────────────────────
     sha256s = [r.fumen_sha256 for r in fumen_best if r.fumen_sha256]

@@ -145,64 +145,6 @@ async def test_non_bmz_options_named_like_bmz_history_remain_opaque(monkeypatch)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("malformed", [
-    [{"at": "not-a-number", "order": 1, "clear_type": 2}],
-    ["not-an-object"],
-    [{"at": 1e300, "order": 2, "clear_type": 3}],
-    [{"order": 3, "clear_type": 3}],
-    [{"at": None, "order": 3, "clear_type": 3}],
-    [{"at": True, "order": 4, "clear_type": 3}],
-])
-async def test_malformed_bmz_state_history_falls_back_to_full_scope(monkeypatch, malformed):
-    """Unparseable BMZ history times widen the dirty scope instead of failing the sync."""
-    url = _disposable_url()
-    if url is None:
-        pytest.skip("Requires the explicitly isolated sync optimization database")
-    from datetime import UTC, datetime
-
-    from app.tasks.ranking_calculator import recalculate_user_rankings
-
-    monkeypatch.setattr(recalculate_user_rankings, "delay", lambda _value: None)
-    uid = uuid.uuid4()
-    engine = create_async_engine(url)
-    native = {"clear_type": 1, "exscore": 50, "notes": 100, "min_bp": 40, "max_combo": 10}
-    item = {"client_type": "bmz_beatoraja", "fumen_sha256": uuid.uuid4().hex * 2, "fumen_md5": uuid.uuid4().hex,
-            "scorehash": "bmz-malformed", "clear_type": 1, "exscore": 50, "notes": 100, "min_bp": 40,
-            "max_combo": 10, "play_count": 1, "clear_count": 0,
-            "options": {"bmz_import_only": False, "bmz_event_order": 1, "bmz_baseline": None,
-                        "bmz_native_best": native, "source_kinds": ["Local"], "bmz_revision": [1, 0],
-                        "bmz_event_state": native, "bmz_state_history": malformed},
-            "recorded_at": datetime(2026, 11, 20, 9, tzinfo=UTC).isoformat()}
-    try:
-        async with engine.begin() as conn:
-            # Not a first sync, so the scope (not the first-sync exclusion) decides the dirty range.
-            await conn.execute(text("""INSERT INTO users (id, username, first_synced_at)
-                                       VALUES (:uid, :name, '{"bmz": "2026-01-01T00:00:00+00:00"}'::jsonb)"""),
-                               {"uid": uid, "name": f"bmz-malformed-{uid}"})
-        first = await _sync(engine, uid, [item])
-        assert first["errors"] == [] and first["inserted"] == 1
-        async with engine.begin() as conn:
-            state = (await conn.execute(text(
-                "SELECT force_full, dirty_from FROM user_ranking_recalc_state WHERE user_id=:uid"), {"uid": uid})).one()
-            assert state.force_full and state.dirty_from is None
-            await conn.execute(text("""
-                UPDATE user_ranking_recalc_state SET force_full=false, applied_version=requested_version,
-                       affected_table_ids='[]'::jsonb WHERE user_id=:uid"""), {"uid": uid})
-        # A newer revision refreshes the stored play; the old malformed history is read in Python.
-        refreshed = {**item, "exscore": 60, "options": {**item["options"], "bmz_revision": [2, 0]}}
-        second = await _sync(engine, uid, [refreshed])
-        assert second["errors"] == []
-        async with engine.connect() as conn:
-            state = (await conn.execute(text(
-                "SELECT force_full FROM user_ranking_recalc_state WHERE user_id=:uid"), {"uid": uid})).one()
-            assert state.force_full
-    finally:
-        async with engine.begin() as conn:
-            await conn.execute(text("DELETE FROM users WHERE id=:uid"), {"uid": uid})
-        await engine.dispose()
-
-
-@pytest.mark.asyncio
 async def test_acknowledged_chart_recreated_by_detail_sync_converges_on_quick_sync(monkeypatch):
     """A deleted/recreated fumen must repair the cached score without a full resend."""
     url = _disposable_url()
