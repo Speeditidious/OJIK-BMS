@@ -847,3 +847,67 @@ fn revision23_fixture_quick_full_forced_cache_workflow() {
     );
     std::fs::remove_dir_all(scratch).unwrap();
 }
+
+#[cfg(test)]
+#[test]
+fn v19_and_v34_use_only_defaults_for_absent_columns() {
+    for version in [19, 34] {
+        let path = std::env::temp_dir().join(format!("bmz-v{version}-{}.db", uuid::Uuid::new_v4()));
+        let db = Connection::open(&path).unwrap();
+        let judges = JUDGMENTS
+            .map(|(_, name)| format!("{name} INTEGER NOT NULL DEFAULT 1"))
+            .join(", ");
+        let source_kind = if version == 34 {
+            ", source_kind TEXT DEFAULT 'Local'"
+        } else {
+            ""
+        };
+        db.execute_batch(&format!(
+            "PRAGMA user_version = {version};
+            CREATE TABLE player_info (id INTEGER, player_uuid TEXT);
+            INSERT INTO player_info VALUES (1, 'legacy-profile');
+            CREATE TABLE player_stats (playtime_seconds INTEGER);
+            INSERT INTO player_stats VALUES (20);
+            CREATE TABLE score_history (
+                chart_sha256 TEXT, played_at INTEGER, clear_type TEXT, total_notes INTEGER,
+                ex_score INTEGER, bp INTEGER, max_combo INTEGER, autoplay INTEGER, {judges},
+                ln_policy TEXT DEFAULT 'ForceLn', rule_mode TEXT DEFAULT 'Lr2Oraja',
+                double_option TEXT DEFAULT 'Off' {source_kind}
+            );"
+        ))
+        .unwrap();
+        db.execute(
+            "INSERT INTO score_history (chart_sha256, played_at, clear_type,
+            total_notes, ex_score, bp, max_combo, autoplay, double_option)
+            VALUES (?1, 100, 'Hard', 100, 150, 3, 40, 0, 'Off'),
+                   (?1, 200, 'Max', 100, 200, 0, 100, 0, 'Battle')",
+            ["a".repeat(64)],
+        )
+        .unwrap();
+        if version == 34 {
+            db.execute(
+                "UPDATE score_history SET source_kind = 'Lr2' WHERE played_at = 200",
+                [],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let result = parse_scores(path.to_str().unwrap(), 300).unwrap();
+        assert_eq!(result.player_uuid, "legacy-profile");
+        assert_eq!(result.stats.playtime, Some(20));
+        assert_eq!(
+            result.stats.playcount,
+            Some(if version == 19 { 2 } else { 1 })
+        );
+        assert_eq!(result.scores[0].client_type, "bmz_lr2oraja");
+        assert_eq!(result.scores[0].exscore, Some(150));
+        assert!(result
+            .missing_optional
+            .contains(&"normal_best_eligible".to_string()));
+        assert_eq!(
+            result.missing_optional.contains(&"source_kind".to_string()),
+            version == 19
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+}

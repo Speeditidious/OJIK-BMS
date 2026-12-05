@@ -3742,3 +3742,7 @@ fn confirm_bmz_profile(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "bmz_live_test.rs"]
+mod bmz_live_test;
