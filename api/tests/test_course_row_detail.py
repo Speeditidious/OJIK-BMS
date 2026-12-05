@@ -40,7 +40,8 @@ class _Session:
 
 
 @pytest.mark.asyncio
-async def test_course_row_detail_returns_aggregate_record_and_ordered_stages(monkeypatch):
+@pytest.mark.parametrize("mode,label", [(0, "LN"), (1, "CN"), (2, "HCN"), (None, None)])
+async def test_course_row_detail_returns_aggregate_record_and_ordered_stages(monkeypatch, mode, label):
     target_user = SimpleNamespace(id=uuid.uuid4(), is_active=True)
     course_hash = "sha-1sha-2"
     course = SimpleNamespace(
@@ -58,7 +59,7 @@ async def test_course_row_detail_returns_aggregate_record_and_ordered_stages(mon
         clear_type=5,
         exscore=2000,
         judgments={"epg": 900, "lpg": 100, "egr": 0, "lgr": 0},
-        options={"option": 1},
+        options={"option": 1, "mode": mode},
         recorded_at=datetime(2026, 6, 1, tzinfo=UTC),
     )
     stages = [
@@ -89,6 +90,7 @@ async def test_course_row_detail_returns_aggregate_record_and_ordered_stages(mon
     assert result.course_name == "Course A"
     assert result.records[0].client_type == "beatoraja"
     assert result.records[0].option_label == "MIRROR"
+    assert result.records[0].long_note_mode == label
     assert result.records[0].judgment_detail["judgments"][0]["count"] == 1000
     assert [stage.model_dump() for stage in result.stages] == [
         {"stage": 1, "level": "★1", "title": "First", "fumen_sha256": "sha-1", "fumen_md5": "md5-1", "table_symbol": "★"},
@@ -137,6 +139,7 @@ async def test_course_row_detail_preserves_missing_stage(monkeypatch):
     )
 
     assert result.records[0].option_label == "RANDOM"
+    assert result.records[0].long_note_mode is None
     assert [stage.model_dump() for stage in result.stages] == [
         {"stage": 1, "level": None, "title": None, "fumen_sha256": None, "fumen_md5": None, "table_symbol": "★"},
         {"stage": 2, "level": None, "title": None, "fumen_sha256": None, "fumen_md5": None, "table_symbol": "★"},

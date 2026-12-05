@@ -112,13 +112,6 @@ async def test_goal_default_resolves_bmz_to_a_score_rule():
     assert await _resolve_default_client_type('test', db) == 'bmz_lr2oraja'
 
 
-def test_course_row_detail_keeps_legacy_shape():
-    """The course detail payload does not include chart-only LN metadata."""
-    from app.routers.scores import CourseRowDetailRecord
-
-    assert "long_note_mode" not in CourseRowDetailRecord.model_fields
-
-
 @pytest.mark.parametrize('tied', [False, True])
 def test_bmz_rules_share_one_source_badge(tied):
     """Best fields from two BMZ rules still belong to the BMZ driver."""
