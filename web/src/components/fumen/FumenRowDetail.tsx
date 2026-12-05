@@ -264,19 +264,12 @@ function ClientSection({ record }: { record: RowDetailRecord }) {
       className={cn(
         "h-full justify-items-center",
         record.long_note_mode
-          ? "grid grid-rows-2 items-start"
+          ? "grid grid-rows-2 items-start gap-y-3"
           : "flex flex-col items-center",
       )}
     >
       <DetailInfoBlock label={t("fumenRowDetail.client")}>
-        <span
-          className={cn(
-            "text-label font-semibold text-foreground",
-            isBmzClient(record.client_type) && "whitespace-nowrap",
-          )}
-        >
-          {label}
-        </span>
+        <span className="text-label font-semibold text-foreground whitespace-nowrap">{label}</span>
       </DetailInfoBlock>
       {record.long_note_mode && (
         <DetailInfoBlock label={t("fumenRowDetail.longNoteMode")}>
@@ -420,15 +413,15 @@ function CourseRecordCard({ record }: { record: CourseRowDetailRecord }) {
     <div className="py-3 px-4 flex flex-col gap-2 min-w-[140px] items-center justify-center flex-1 sm:flex-none">
       {/* Client badge */}
       <div>
-        <span
-          className={cn(
-            "text-caption font-semibold px-1.5 py-0.5 rounded bg-muted/60 text-muted-foreground",
-            isBmzClient(record.client_type) && "whitespace-nowrap",
-          )}
-        >
+        <span className="text-caption font-semibold px-1.5 py-0.5 rounded bg-muted/60 text-muted-foreground whitespace-nowrap">
           {clientLabel}
         </span>
       </div>
+      {record.long_note_mode && (
+        <DetailInfoBlock label={t("fumenRowDetail.longNoteMode")}>
+          <span className="text-label font-semibold tracking-wide text-foreground">{record.long_note_mode}</span>
+        </DetailInfoBlock>
+      )}
       {/* Judgment table */}
       {record.judgment_detail && <JudgmentSection record={judgmentRecord} showLabel={false} />}
     </div>

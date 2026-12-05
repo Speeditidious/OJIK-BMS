@@ -39,7 +39,7 @@ import {
 import { resolveCourseClearDisplay } from "@/lib/course-update-clear-core.mjs";
 import { clearTdClass, rankTdClass } from "@/lib/score-cell-class";
 import { GoalAchievementList } from "@/components/goals/GoalAchievementList";
-import { compareEnvLabels } from "@/lib/client-types";
+import { envSortIndex } from "@/lib/client-types";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -1169,7 +1169,9 @@ function FumenTab({
           );
           break;
         case "env":
-          cmp = compareEnvLabels(a.source_client ?? a.client_type, b.source_client ?? b.client_type);
+          cmp =
+            envSortIndex(a.source_client ?? a.client_type) - envSortIndex(b.source_client ?? b.client_type) ||
+            (a.source_client ?? a.client_type).localeCompare(b.source_client ?? b.client_type);
           break;
       }
       return sortAsc ? cmp : -cmp;

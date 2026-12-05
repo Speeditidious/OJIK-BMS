@@ -44,11 +44,6 @@ export function normalizeClearTypeVisibility(raw: unknown): ClearTypeVisibilityP
 export function firstSyncDatesFrom(
   map: Record<string, string | null | undefined> | null | undefined,
 ): Partial<Record<ClientFamily, string>> | undefined;
-export function compareEnvLabels(
-  a: string | null | undefined,
-  b: string | null | undefined,
-  compareText?: (left: string, right: string) => number,
-): number;
 export function resolveCalculatorClientType(
   lr2SyncedAt: string | null | undefined,
   beatorajaSyncedAt: string | null | undefined,

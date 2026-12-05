@@ -119,19 +119,6 @@ export function envSortIndex(label) {
   return 4;
 }
 
-/**
- * Client-side env comparator. Labels that are not BMZ compare exactly as before BMZ support
- * (plain localeCompare unless the caller passes its own `compareText`); BMZ labels sort after every non-BMZ label (including empty).
- */
-export function compareEnvLabels(a, b, compareText = (x, y) => x.localeCompare(y)) {
-  const left = a ?? "";
-  const right = b ?? "";
-  const leftBmz = left.toUpperCase().startsWith("BMZ");
-  const rightBmz = right.toUpperCase().startsWith("BMZ");
-  if (leftBmz !== rightBmz) return leftBmz ? 1 : -1;
-  return compareText(left, right);
-}
-
 /** Normalise raw clear_type_visibility preferences, including the per-client bmz bucket. */
 export function normalizeClearTypeVisibility(raw) {
   const empty = { mode: "global", global: {}, all: {}, lr2: {}, beatoraja: {}, bmz: {} };

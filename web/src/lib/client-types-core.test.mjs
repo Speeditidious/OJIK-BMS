@@ -3,7 +3,6 @@ import test from "node:test";
 
 import {
   BMZ_RULE_TYPES,
-  compareEnvLabels,
   bmzDriverState,
   clientDisplayLabel,
   clientFamily,
@@ -221,18 +220,4 @@ test("bmzDriverState: with nothing remembered, uses the caller default then bmz_
   assert.deepEqual(bmzDriverState("lr2", null, "bmz_lr2oraja_dx"), { active: false, rule: "bmz_lr2oraja_dx" });
   assert.deepEqual(bmzDriverState("lr2", null, null), { active: false, rule: "bmz_beatoraja" });
   assert.deepEqual(bmzDriverState("beatoraja", undefined, "lr2"), { active: false, rule: "bmz_beatoraja" });
-});
-
-test("env label compare: legacy pairs keep the production localeCompare order", () => {
-  const sorted = ["MIX", "LR", "", "BR"].sort(compareEnvLabels);
-  assert.deepEqual(sorted, ["", "BR", "LR", "MIX"]);
-  assert.equal(compareEnvLabels("LR", "BR"), "LR".localeCompare("BR"));
-});
-
-test("env label compare: BMZ labels sort after every non-BMZ label, consistently", () => {
-  assert.deepEqual(["BMZ", "MIX", "", "LR", "BR"].sort(compareEnvLabels), ["", "BR", "LR", "MIX", "BMZ"]);
-  assert.ok(compareEnvLabels("BMZ", "MIX") > 0);
-  assert.ok(compareEnvLabels("MIX", "BMZ") < 0);
-  assert.equal(compareEnvLabels("BMZ", "BMZ"), 0);
-  assert.equal(compareEnvLabels(null, undefined), 0);
 });

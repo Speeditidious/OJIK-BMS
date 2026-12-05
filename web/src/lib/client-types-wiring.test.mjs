@@ -108,10 +108,10 @@ test("song list keeps global total plays and adds a personal play-count column",
   }
 });
 
-test("env sorts use the legacy-preserving comparator", () => {
+test("env sorts use envSortIndex", () => {
   for (const file of ["components/tables/TableDetail.tsx", "components/dashboard/ScoreUpdates.tsx", "components/ranking/ContributionTable.tsx"]) {
     const src = read(file);
-    assert.match(src, /compareEnvLabels/, file);
-    assert.doesNotMatch(src, /envSortIndex/, file);
+    assert.match(src, /envSortIndex/, file);
+    assert.doesNotMatch(src, /compareEnvLabels/, file);
   }
 });

@@ -25,7 +25,7 @@ import { shouldToggleFumenRow } from "@/lib/fumen-row-toggle-core.mjs";
 import { CLEAR_TYPE_LABELS } from "@/components/charts/ClearDistributionChart";
 import type { DifficultyTableDetail, TableFumen } from "@/types";
 import { clearText } from "@/components/dashboard/RecentActivity";
-import { compareEnvLabels } from "@/lib/client-types";
+import { envSortIndex } from "@/lib/client-types";
 
 type SortKey = "level" | "title" | "lamp" | "score" | "rate" | "rank" | "min_bp" | "plays" | "option" | "bpm" | "notes" | "length" | "env";
 type SortDir = "asc" | "desc";
@@ -129,7 +129,9 @@ export function TableDetail({ tableId, isLoggedIn, selectedLevel, onLevelChange 
           cmp = (a.length ?? -1) - (b.length ?? -1);
           break;
         case "env":
-          cmp = compareEnvLabels(a.user_score?.source_client, b.user_score?.source_client);
+          cmp =
+            envSortIndex(a.user_score?.source_client) - envSortIndex(b.user_score?.source_client) ||
+            (a.user_score?.source_client ?? "").localeCompare(b.user_score?.source_client ?? "");
           break;
       }
       return sortDir === "asc" ? cmp : -cmp;
