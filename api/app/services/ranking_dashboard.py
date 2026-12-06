@@ -28,7 +28,12 @@ from app.services.ranking_calculator import (
 )
 from app.services.ranking_config import TableRankingConfig
 from app.utils.bmz_events import expand_bmz_history_rows
-from app.utils.client_types import is_bmz, is_bmz_imported_event, score_eligibility_sql
+from app.utils.client_types import (
+    is_bmz,
+    is_bmz_imported_event,
+    score_eligibility_sql,
+    stats_client_type,
+)
 from app.utils.score_rank import max_minus_score
 from app.utils.text_normalization import loose_text_matches
 
@@ -1269,6 +1274,20 @@ def _apply_history_row(
     return (canonical, True)
 
 
+def rating_update_excluded_dates(first_synced_at: dict[str, str] | None) -> set[tuple[str, date]]:
+    """Return first-sync dates keyed by client family."""
+    return {
+        (client, datetime.fromisoformat(timestamp).date())
+        for client, timestamp in (first_synced_at or {}).items()
+        if timestamp
+    }
+
+
+def rating_update_is_excluded(row, day: date, excluded_dates: set[tuple[str, date]]) -> bool:
+    """Check whether this client's first sync falls on the row's day."""
+    return (stats_client_type(row.get("client_type")), day) in excluded_dates
+
+
 async def _compute_rating_update_sweep(
     user_id: uuid.UUID,
     table_cfg: TableRankingConfig,
@@ -1277,7 +1296,7 @@ async def _compute_rating_update_sweep(
     start_date: date,
     end_date: date,
     target_date: date | None = None,
-    excluded_dates: set[date] | None = None,
+    excluded_dates: set[tuple[str, date]] | None = None,
     include_updated_keys: bool = False,
     include_detail_entries: bool = False,
 ) -> dict[str, Any]:
@@ -1330,20 +1349,14 @@ async def _compute_rating_update_sweep(
 
     current_date = start_date
     while current_date <= end_date:
-        is_excluded_date = current_date in excluded_dates
-        previous_values_snapshot: dict[tuple[str | None, str | None], float] | None = None
-        previous_top_keys_snapshot: set[tuple[str | None, str | None]] = set()
-        day_updated_keys: set[tuple[str | None, str | None]] = set()
-        native_updated_keys: set[tuple[str | None, str | None]] = set()
-        imported_updated_keys: set[tuple[str | None, str | None]] = set()
-
-        if not is_excluded_date:
-            previous_values_snapshot = dict(current_values)
-            previous_top_keys_snapshot = _top_keys_from_values(
-                previous_values_snapshot,
-                targets_by_key,
-                table_cfg.top_n,
-            )
+        previous_values_snapshot = dict(current_values)
+        previous_top_keys_snapshot = _top_keys_from_values(
+            previous_values_snapshot, targets_by_key, table_cfg.top_n,
+        )
+        native_updated_keys = set()
+        imported_updated_keys = set()
+        excluded_updated_keys = set()
+        included_updated_keys = set()
 
         while row_index < len(history_rows):
             row = history_rows[row_index]
@@ -1364,20 +1377,17 @@ async def _compute_rating_update_sweep(
             )
             if changed and canonical is not None:
                 _promote_top_n(canonical, current_values.get(canonical, 0.0), table_cfg.top_n, top_set, top_heap, current_values)
-                day_updated_keys.add(canonical)
                 if abs(current_values.get(canonical, 0.0) - previous_value) > 1e-9:
+                    if rating_update_is_excluded(row, current_date, excluded_dates):
+                        excluded_updated_keys.add(canonical)
+                    elif not is_bmz_imported_event(row.get("client_type"), row.get("options")):
+                        included_updated_keys.add(canonical)
                     if is_bmz_imported_event(row.get("client_type"), row.get("options")):
                         imported_updated_keys.add(canonical)
                     elif has_imported_events and _is_top_rating_key(canonical, current_values, targets_by_key, table_cfg.top_n):
                         native_updated_keys.add(canonical)
             row_index += 1
 
-        if is_excluded_date:
-            counts_by_date[current_date.isoformat()] = 0
-            current_date += timedelta(days=1)
-            continue
-
-        assert previous_values_snapshot is not None
         current_top_keys = _top_keys_from_values(current_values, targets_by_key, table_cfg.top_n)
         updated_top_keys = _rating_update_countable_top_keys(
             previous_values_snapshot,
@@ -1386,6 +1396,7 @@ async def _compute_rating_update_sweep(
             current_top_keys,
         )
         updated_top_keys -= imported_updated_keys - native_updated_keys
+        updated_top_keys -= excluded_updated_keys - included_updated_keys
         date_key = current_date.isoformat()
         counts_by_date[date_key] = len(updated_top_keys)
 
@@ -1432,7 +1443,7 @@ async def compute_rating_updates(
     target_date: date | None = None,
     from_date: date | None = None,
     to_date: date | None = None,
-    excluded_dates: set[date] | None = None,
+    excluded_dates: set[tuple[str, date]] | None = None,
 ) -> dict[str, Any]:
     """Compute rating-update counts via a single chronological sweep."""
     start_date, end_date = _resolve_date_window(
@@ -1472,7 +1483,7 @@ async def compute_rating_updates_aggregated(
     target_date: date | None = None,
     from_date: date | None = None,
     to_date: date | None = None,
-    excluded_dates: set[date] | None = None,
+    excluded_dates: set[tuple[str, date]] | None = None,
 ) -> dict[str, Any]:
     """Aggregate rating-update counts across every ranking-enabled table with key dedupe."""
     start_date, end_date = _resolve_date_window(
@@ -1606,7 +1617,7 @@ async def compute_rating_breakdown(
     table_symbol: str,
     exp_level_step: float,
     target_date: date,
-    excluded_dates: set[date] | None = None,
+    excluded_dates: set[tuple[str, date]] | None = None,
 ) -> dict[str, Any]:
     """Return per-day EXP/Rating/BMSFORCE breakdown for one ranking table."""
     excluded_dates = excluded_dates or set()
@@ -1655,6 +1666,7 @@ async def compute_rating_breakdown(
         for key, per_client_map in per_client_prev.items()
     }
     day_updated_keys: set[tuple[str | None, str | None]] = set()
+    excluded_updated_keys = set()
     day_rows_by_key: dict[tuple[str | None, str | None], list[PerClientBest]] = {}
 
     while row_index < len(history_rows):
@@ -1672,11 +1684,12 @@ async def compute_rating_breakdown(
             table_cfg,
             per_client_curr,
         )
+        excluded = rating_update_is_excluded(row, target_date, excluded_dates)
         if changed and canonical is not None:
-            day_updated_keys.add(canonical)
+            (excluded_updated_keys if excluded else day_updated_keys).add(canonical)
         # Collect per-client rows for this day regardless of whether best-score changed
         canon = _canonical_key(row["fumen_sha256"], row["fumen_md5"], sha256_to_md5, md5_to_sha256)
-        if canon != (None, None) and canon in targets_by_key and row.get("client_type"):
+        if not excluded and canon != (None, None) and canon in targets_by_key and row.get("client_type"):
             day_rows_by_key.setdefault(canon, []).append(
                 PerClientBest(
                     client_type=str(row["client_type"]),
@@ -1689,19 +1702,12 @@ async def compute_rating_breakdown(
             )
         row_index += 1
 
-    target_date_excluded = target_date in excluded_dates
-    if target_date_excluded:
-        day_updated_keys.clear()
-        day_rows_by_key.clear()
-
     previous_top_keys = _top_keys_from_values(prev_values, targets_by_key, table_cfg.top_n)
     current_top_keys = _top_keys_from_values(curr_values, targets_by_key, table_cfg.top_n)
     exp_candidate_keys: set[tuple[str | None, str | None]] = set()
-    candidate_keys = day_updated_keys | previous_top_keys | current_top_keys
-    if target_date_excluded:
-        previous_top_keys = set()
-        current_top_keys = set()
-        candidate_keys = set()
+    candidate_keys = (day_updated_keys | previous_top_keys | current_top_keys) - (
+        excluded_updated_keys - day_updated_keys
+    )
     exp_rank_map, exp_total_entries = _capture_ranks_for_targets(curr_values, targets_by_key, day_updated_keys)
     exp_previous_rank_map, _ = _capture_ranks_for_targets(prev_values, targets_by_key, day_updated_keys)
     rating_rank_map, rating_total_entries = _capture_ranks_for_targets(curr_values, targets_by_key, candidate_keys)

@@ -36,6 +36,7 @@ from app.services.ranking_dashboard import (
     compute_rating_updates,
     compute_rating_updates_aggregated,
     get_user_ranking_version,
+    rating_update_excluded_dates,
     resolve_best_state_row,
     resolve_best_state_timestamps,
 )
@@ -117,7 +118,7 @@ async def _fetch_aggregated_rating_update_rows(
         payload = await compute_rating_updates_aggregated(
             user_id=target_user.id, ranking_tables=ranking_tables, db=db,
             from_date=from_date, to_date=to_date,
-            excluded_dates=_rating_update_excluded_dates(target_user),
+            excluded_dates=rating_update_excluded_dates(target_user.first_synced_at),
         )
         return payload.get("dates", []), False
 
@@ -162,17 +163,6 @@ def _initial_sync_exclusion_filters(user: User) -> list:
             )
     return conditions
 
-
-def _rating_update_excluded_dates(user: User) -> set[date_cls]:
-    """Return first-sync calendar dates that should skip rating-update aggregation."""
-    first_synced = user.first_synced_at or {}
-    excluded_dates: set[date_cls] = set()
-    for client_type in ("lr2", "beatoraja", "bmz"):
-        ts_str = first_synced.get(client_type)
-        if not ts_str:
-            continue
-        excluded_dates.add(datetime.fromisoformat(ts_str).date())
-    return excluded_dates
 
 
 def _find_prev_row(
@@ -1114,8 +1104,8 @@ async def get_rating_updates(
         raise HTTPException(status_code=404, detail=f"Table '{table_slug}' not found")
 
     max_synced_at, calculated_at = await get_user_ranking_version(target_user.id, table_cfg.table_id, db)
-    excluded_dates = _rating_update_excluded_dates(target_user)
-    excluded_dates_key = tuple(sorted(day.isoformat() for day in excluded_dates))
+    excluded_dates = rating_update_excluded_dates(target_user.first_synced_at)
+    excluded_dates_key = tuple(sorted(excluded_dates))
     cache_key = (
         str(target_user.id),
         table_slug,
@@ -1211,8 +1201,8 @@ async def get_rating_updates_aggregated(
         raise HTTPException(status_code=503, detail="Ranking config not initialised") from exc
 
     max_synced_at, max_calculated_at = await _get_ranking_aggregate_version(target_user, db)
-    excluded_dates = _rating_update_excluded_dates(target_user)
-    excluded_dates_key = tuple(sorted(day.isoformat() for day in excluded_dates))
+    excluded_dates = rating_update_excluded_dates(target_user.first_synced_at)
+    excluded_dates_key = tuple(sorted(excluded_dates))
     cache_key = (
         str(target_user.id),
         year,
@@ -1286,8 +1276,8 @@ async def get_rating_breakdown(
     table_symbol = table_row.scalar_one_or_none() or ""
 
     max_synced_at, calculated_at = await get_user_ranking_version(target_user.id, table_cfg.table_id, db)
-    excluded_dates = _rating_update_excluded_dates(target_user)
-    excluded_dates_key = tuple(sorted(day.isoformat() for day in excluded_dates))
+    excluded_dates = rating_update_excluded_dates(target_user.first_synced_at)
+    excluded_dates_key = tuple(sorted(excluded_dates))
     cache_key = (
         str(target_user.id),
         table_slug,
@@ -1587,7 +1577,7 @@ async def get_recent_updates(
                     ranking_tables=ranking_cfg.tables,
                     db=db,
                     target_date=target_date_obj,
-                    excluded_dates=_rating_update_excluded_dates(target_user),
+                    excluded_dates=rating_update_excluded_dates(target_user.first_synced_at),
                 )
                 day_summary_out["rating_updates"] = aggregated_rating_payload.get("count") or 0
                 rating_update_tables_out = aggregated_rating_payload.get("tables") or []

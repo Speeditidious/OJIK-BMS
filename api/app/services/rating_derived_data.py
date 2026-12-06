@@ -40,11 +40,13 @@ from app.services.ranking_dashboard import (
     _query_table_score_history,
     _rating_update_countable_top_keys,
     _top_keys_from_values,
+    rating_update_excluded_dates,
+    rating_update_is_excluded,
 )
 from app.utils.client_types import is_bmz_imported_event, score_client_filter
 
 _INSERT_CHUNK_SIZE = 1000
-RATING_DERIVED_SCHEMA_VERSION = 4
+RATING_DERIVED_SCHEMA_VERSION = 5
 
 
 def _ranking_config_fingerprint(config: RankingConfig) -> str:
@@ -138,18 +140,6 @@ async def select_user_rating_derived_rebuild_scope(
     return affected_table_ids, earliest
 
 
-def _rating_update_excluded_dates(first_synced_at: dict[str, str] | None) -> set[date]:
-    """Return first-sync dates excluded from rating-update count materialization."""
-    first_synced = first_synced_at or {}
-    excluded_dates: set[date] = set()
-    for client_type in ("lr2", "beatoraja", "bmz"):
-        ts_str = first_synced.get(client_type)
-        if not ts_str:
-            continue
-        excluded_dates.add(datetime.fromisoformat(ts_str).date())
-    return excluded_dates
-
-
 def _is_stale(max_synced_at: datetime | None, calculated_at: datetime | None) -> bool:
     """Return whether derived data should be considered stale."""
     if max_synced_at is None:
@@ -173,7 +163,7 @@ async def _build_user_table_rating_derived_rows(
     user_id: uuid.UUID,
     table_cfg: TableRankingConfig,
     db: AsyncSession,
-    excluded_dates: set[date],
+    excluded_dates: set[tuple[str, date]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[date, set[tuple[str | None, str | None]]]]:
     """Build sparse checkpoints and daily update counts for one ranking table."""
     targets, history_rows = await _query_table_score_history(
@@ -214,6 +204,8 @@ async def _build_user_table_rating_derived_rows(
         previous_values_snapshot = dict(current_values)
         native_updated_keys: set[tuple[str | None, str | None]] = set()
         imported_updated_keys: set[tuple[str | None, str | None]] = set()
+        excluded_updated_keys = set()
+        included_updated_keys = set()
         previous_top_keys = _top_keys_from_values(
             previous_values_snapshot,
             targets_by_key,
@@ -245,6 +237,10 @@ async def _build_user_table_rating_derived_rows(
             if changed and canonical is not None:
                 current_exp += current_values.get(canonical, 0.0) - previous_value
                 if abs(current_values.get(canonical, 0.0) - previous_value) > 1e-9:
+                    if rating_update_is_excluded(row, effective_date, excluded_dates):
+                        excluded_updated_keys.add(canonical)
+                    elif not is_bmz_imported_event(row.get("client_type"), row.get("options")):
+                        included_updated_keys.add(canonical)
                     if is_bmz_imported_event(row.get("client_type"), row.get("options")):
                         imported_updated_keys.add(canonical)
                     elif has_imported_events and _is_top_rating_key(canonical, current_values, targets_by_key, table_cfg.top_n):
@@ -260,6 +256,7 @@ async def _build_user_table_rating_derived_rows(
             current_top_keys,
         )
         updated_top_keys -= imported_updated_keys - native_updated_keys
+        updated_top_keys -= excluded_updated_keys - included_updated_keys
 
         if abs(current_exp - previous_exp) > 1e-9 or abs(current_rating - previous_rating) > 1e-9:
             checkpoints.append(
@@ -274,7 +271,7 @@ async def _build_user_table_rating_derived_rows(
             previous_exp = current_exp
             previous_rating = current_rating
 
-        if effective_date not in excluded_dates and updated_top_keys:
+        if updated_top_keys:
             daily_rows.append(
                 {
                     "user_id": user_id,
@@ -304,7 +301,7 @@ async def rebuild_user_rating_derived_data(
     range, preserving cross-table dedupe.
     """
     user = await db.get(User, user_id)
-    excluded_dates = _rating_update_excluded_dates(user.first_synced_at if user is not None else None)
+    excluded_dates = rating_update_excluded_dates(user.first_synced_at if user is not None else None)
     config_fingerprint = _ranking_config_fingerprint(config)
 
     state_rows = await db.execute(
@@ -471,12 +468,10 @@ async def has_bmz_scores(user_id: uuid.UUID, db: AsyncSession) -> bool:
     ).exists())))
 
 
-async def _has_current_import_event_derived_data(
+async def _has_current_rating_derived_data(
     user_id: uuid.UUID, table_ids: list[uuid.UUID], db: AsyncSession,
 ) -> bool:
-    """Reject old imported-event materializations without invalidating legacy users."""
-    if not await has_bmz_scores(user_id, db):
-        return True
+    """Require the current derived calculation for every affected table."""
     result = await db.execute(select(UserRatingDerivedState).where(
         UserRatingDerivedState.user_id == user_id,
         UserRatingDerivedState.table_id.in_(table_ids),
@@ -517,7 +512,7 @@ async def has_fresh_user_table_rating_derived_data(
             UserTableRatingCheckpoint.table_id == table_id,
         ).limit(1)
     )
-    return derived_exists.scalar_one_or_none() is not None and await _has_current_import_event_derived_data(user_id, [table_id], db)
+    return derived_exists.scalar_one_or_none() is not None and await _has_current_rating_derived_data(user_id, [table_id], db)
 
 
 async def has_fresh_user_rating_derived_data(
@@ -550,7 +545,7 @@ async def has_fresh_user_rating_derived_data(
             UserTableRatingCheckpoint.table_id.in_(table_ids),
         ).limit(1)
     )
-    return derived_exists.scalar_one_or_none() is not None and await _has_current_import_event_derived_data(user_id, table_ids, db)
+    return derived_exists.scalar_one_or_none() is not None and await _has_current_rating_derived_data(user_id, table_ids, db)
 
 
 async def fetch_user_table_rating_history_points(

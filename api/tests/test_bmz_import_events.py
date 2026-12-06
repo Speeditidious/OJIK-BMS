@@ -3,19 +3,18 @@
 Import rows are identified by their recorded provenance. Embedded baselines and
 states stand for earlier local state or a source-proven native aggregate.
 """
+import uuid
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
-import uuid
 
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.models.score import UserScore
-from app.utils import client_types
 from app.services import ranking_dashboard, rating_derived_data
-from tests.test_sync_goal_achievement import db_session
-
+from app.utils import client_types
+from tests.test_sync_goal_achievement import db_session as db_session
 
 CASES = [
     ("bmz_beatoraja", {"source_kinds": ["Lr2"]}, True),
@@ -101,7 +100,11 @@ async def test_same_day_import_then_native_tie_has_no_rating_event(monkeypatch):
 async def test_score_history_hides_imports_but_best_details_keep_rule_state(db_session):
     """Original LR2 rows survive while an import-only BMZ lane is absent everywhere."""
     from app.models.fumen import Fumen
-    from app.routers.scores import get_fumen_row_detail, get_my_scores, get_scores_for_fumen
+    from app.routers.scores import (
+        get_fumen_row_detail,
+        get_my_scores,
+        get_scores_for_fumen,
+    )
     user_id, fumen_id = uuid.uuid4(), uuid.uuid4()
     user = SimpleNamespace(id=user_id, first_synced_at={})
     await db_session.execute(sa.text("CREATE TABLE users (id CHAR(32) PRIMARY KEY, first_synced_at JSON)"))
@@ -196,6 +199,7 @@ async def test_import_only_day_has_no_activity_or_day_summary_events(db_session,
 async def _sync_bmz(payload, user, db_session, queue_calls=None):
     """Run real score ingestion in SQLite, adapting PostgreSQL-only bookkeeping."""
     from unittest.mock import MagicMock, patch
+
     from app.routers import sync
     execute = db_session.execute
     async def execute_without_first_sync_metadata(statement, *args, **kwargs):
@@ -342,10 +346,10 @@ async def test_nonfinal_provenance_repair_signals_final_batch_recalculation(db_s
     assert queued == [0, 1]
 
 
-@pytest.mark.parametrize("client,version,expected", [("lr2", 1, True), ("beatoraja", 1, True), ("bmz_beatoraja", 3, False), ("bmz_beatoraja", 4, True)])
+@pytest.mark.parametrize("client,version,expected", [(client, version, version == 5) for client in ("lr2", "beatoraja", "bmz_beatoraja") for version in (4, 5)])
 @pytest.mark.asyncio
-async def test_derived_freshness_keeps_legacy_and_accepts_current_bmz_schema(db_session, monkeypatch, client, version, expected):
-    """Version invalidation is scoped to users with imported BMZ score state."""
+async def test_derived_freshness_requires_current_schema_for_all_clients(db_session, monkeypatch, client, version, expected):
+    """Version 4 predates client-specific first-sync exclusions for every client."""
     from app.models.ranking import UserRatingDerivedState
     user_id, table_id = uuid.uuid4(), uuid.uuid4()
     for ddl in [

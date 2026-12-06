@@ -15,18 +15,18 @@ from sqlalchemy.dialects import postgresql
 from app.models.score import UserScore
 from app.models.user import User
 from app.routers.analysis import (
-    _build_fumen_aggregate,
     _build_activity_subquery,
+    _build_fumen_aggregate,
     _fetch_aggregated_rating_update_rows,
     _get_daily_plays,
     _get_day_stats,
     _initial_sync_exclusion_filters,
     _initial_sync_exclusion_for_subq,
-    _split_table_level_order,
     _resolve_activity_window,
     _resolve_rating_update_window,
-    get_rating_update_status,
+    _split_table_level_order,
     get_play_summary,
+    get_rating_update_status,
     get_score_updates,
 )
 from app.routers.rankings import get_ranking_display_config, get_ranking_history
@@ -2153,6 +2153,68 @@ async def test_raw_rating_changes_create_breakdown_entries_and_counts(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("new_client", ["beatoraja", "bmz_beatoraja"])
+async def test_rating_updates_keep_lr2_update_on_another_clients_first_day(monkeypatch, new_client):
+    from app.services.ranking_dashboard import rating_update_excluded_dates
+
+    table_cfg = _make_rating_table(top_n=2)
+    user = SimpleNamespace(
+        id=uuid.uuid4(),
+        first_synced_at={
+            "lr2": "2026-04-20T09:00:00+00:00",
+            new_client.split("_")[0]: "2026-04-22T09:00:00+00:00",
+        },
+    )
+    target_date = date(2026, 4, 22)
+    lr2_hash, new_hash = "a" * 32, "b" * 64
+    targets = [
+        {"sha256": None, "md5": lr2_hash, "title": "Alpha", "artist": "Artist", "level": "12"},
+        {"sha256": new_hash, "md5": None, "title": "Beta", "artist": "Artist", "level": "12"},
+    ]
+    history_rows = [
+        {
+            "fumen_sha256": sha256,
+            "fumen_md5": md5,
+            "clear_type": 5,
+            "exscore": exscore,
+            "rate": 90.0,
+            "rank": "AA",
+            "min_bp": 10,
+            "client_type": client,
+            "effective_ts": datetime(2026, 4, day, hour, tzinfo=UTC),
+        }
+        for sha256, md5, client, day, hour, exscore in [
+            (None, lr2_hash, "lr2", 20, 9, 1000),
+            (None, lr2_hash, "lr2", 22, 8, 1200),
+            (new_hash, None, new_client, 22, 9, 1100),
+        ]
+    ]
+
+    async def fake_query(*args, **kwargs):
+        return targets, history_rows
+
+    monkeypatch.setattr("app.services.ranking_dashboard._query_table_score_history", fake_query)
+    monkeypatch.setattr("app.services.rating_derived_data._query_table_score_history", fake_query)
+    monkeypatch.setattr(
+        "app.services.ranking_dashboard._contribution_value",
+        lambda score, level, *_: (float(score.exscore or 0), level),
+    )
+    excluded_dates = rating_update_excluded_dates(user.first_synced_at)
+    result = await compute_rating_updates(
+        user_id=user.id, table_cfg=table_cfg, db=object(), table_symbol="ST",
+        target_date=target_date, excluded_dates=excluded_dates,
+    )
+    _, daily_rows, updated_keys = await _build_user_table_rating_derived_rows(
+        user_id=user.id, table_cfg=table_cfg, db=object(), excluded_dates=excluded_dates,
+    )
+
+    assert result["count"] == 1
+    assert [entry["md5"] for entry in result["entries"]] == [lr2_hash]
+    assert [(row["effective_date"], row["update_count"]) for row in daily_rows] == [(target_date, 1)]
+    assert updated_keys == {target_date: {(None, lr2_hash)}}
+
+
+@pytest.mark.asyncio
 async def test_rating_updates_skip_excluded_first_sync_date_but_keep_later_baseline(monkeypatch):
     table_cfg = _make_rating_table(top_n=1)
     first_sync_date = date(2026, 4, 21)
@@ -2207,7 +2269,7 @@ async def test_rating_updates_skip_excluded_first_sync_date_but_keep_later_basel
         lambda raw_rating, _level: raw_rating / 1000.0,
     )
 
-    excluded_dates = {first_sync_date}
+    excluded_dates = {("lr2", first_sync_date)}
     excluded_day = await compute_rating_updates(
         user_id=uuid.uuid4(),
         table_cfg=table_cfg,
@@ -2271,7 +2333,7 @@ async def test_rating_updates_aggregated_skips_excluded_first_sync_date(monkeypa
         ranking_tables=[table_cfg],
         db=object(),
         target_date=excluded_date,
-        excluded_dates={excluded_date},
+        excluded_dates={("lr2", excluded_date)},
     )
 
     assert result["date"] == "2026-04-21"
@@ -2329,7 +2391,7 @@ async def test_rating_breakdown_skips_excluded_first_sync_date(monkeypatch):
         table_symbol="ST",
         exp_level_step=100.0,
         target_date=excluded_date,
-        excluded_dates={excluded_date},
+        excluded_dates={("lr2", excluded_date)},
     )
 
     assert result["exp_contributions"] == []
