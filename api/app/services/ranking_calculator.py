@@ -15,9 +15,10 @@ from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import Date, and_, cast, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.score import UserScore
 from app.services.initial_sync import INITIAL_SYNC_SQL_INTERVAL
 from app.services.ranking_config import (
     RankingConfig,
@@ -25,7 +26,16 @@ from app.services.ranking_config import (
     get_effective_dans,
 )
 from app.utils.bmz_events import end_of_day, expand_bmz_history_rows, state_before
-from app.utils.client_types import judgment_family, score_eligibility_sql
+from app.utils.client_types import (
+    eligible_score,
+    score_client_filter,
+    score_eligibility_sql,
+)
+from app.utils.course_hashes import (
+    course_hash_key,
+    course_matches_hash,
+    match_course_hash_key,
+)
 
 # ── Clear-type integer → lamp name ───────────────────────────────────────────
 # LR2 and Beatoraja share the same clear_type integer encoding.
@@ -631,23 +641,6 @@ async def bulk_query_best_scores(
     return user_scores
 
 
-def _partial_sha256_match(stored: str, sha_list: list[str | None]) -> bool:
-    """Check Beatoraja fumen_hash_others against a partially-known sha256 list.
-
-    sha_list contains sha256 values for each course member in order.
-    None positions are treated as wildcards (any 64-char hex accepted).
-    stored must be exactly 64 * len(sha_list) characters long.
-    """
-    if len(stored) != 64 * len(sha_list):
-        return False
-    for i, sha in enumerate(sha_list):
-        if sha is None:
-            continue
-        if stored[i * 64 : (i + 1) * 64] != sha:
-            return False
-    return True
-
-
 async def check_dan_clearance(
     user_id: uuid.UUID,
     table_cfg: TableRankingConfig,
@@ -679,54 +672,26 @@ async def check_dan_clearance(
             )
         )
         course = course_result.scalar_one_or_none()
-        if course is None:
+        if course is None or not course.md5_list:
             continue
 
-        md5_list = course.md5_list or []
-        if not md5_list:
-            continue
-        joined_md5 = "".join(str(m) for m in md5_list if m)
-        sha256_list = course.sha256_list or []
-        # Build partial-match LIKE pattern: None positions → '_' × 64 (SQL LIKE wildcard).
-        # Only activate Beatoraja matching when at least one sha256 is known.
-        bea_pattern: str | None = None
-        if (
-            sha256_list
-            and len(sha256_list) == len(md5_list)
-            and any(s for s in sha256_list)
-        ):
-            bea_pattern = "".join(s if s else "_" * 64 for s in sha256_list)
-
-        conditions: list[str] = []
-        params: dict[str, Any] = {"user_id": str(user_id)}
-        if joined_md5:
-            conditions.append("fumen_hash_others LIKE :lr2_pattern")
-            params["lr2_pattern"] = f"%{joined_md5}"
-        if bea_pattern:
-            # sha256 hex contains only 0-9a-f, so '_' and '%' escaping is unnecessary
-            conditions.append("fumen_hash_others LIKE :bea_pattern")
-            params["bea_pattern"] = bea_pattern
+        conditions = []
+        for client in ("lr2", "beatoraja", "bmz"):
+            key = course_hash_key(course, "bmz_beatoraja" if client == "bmz" else client)
+            if key and (client == "lr2" or len(course.md5_list) == len(course.sha256_list or ())):
+                conditions.append(and_(
+                    score_client_filter(UserScore.client_type, client),
+                    match_course_hash_key(UserScore.fumen_hash_others, key, client),
+                ))
         if not conditions:
             continue
 
-        date_clause = ""
-        if as_of is not None:
-            date_clause = "AND COALESCE(recorded_at, synced_at)::date <= :as_of"
-            params["as_of"] = as_of.isoformat()
-
-        score_result = await db.execute(
-            text(f"""
-                SELECT client_type, clear_type, options
-                FROM user_scores us
-                WHERE user_id = :user_id
-                  AND ({score_eligibility_sql()})
-                  AND ({' OR '.join(conditions)})
-                  {date_clause}
-            """),
-            params,
+        query = select(UserScore.client_type, UserScore.clear_type, UserScore.options).where(
+            UserScore.user_id == user_id, eligible_score(UserScore), or_(*conditions),
         )
-        # A historical check must not use a lamp learned after the cutoff.
-        rows = [SimpleNamespace(**row) for row in score_result.mappings().all()]
+        if as_of is not None:
+            query = query.where(cast(func.coalesce(UserScore.recorded_at, UserScore.synced_at), Date) <= as_of)
+        rows = [SimpleNamespace(**row) for row in (await db.execute(query)).mappings().all()]
         if as_of is not None:
             rows = [state_before(row, end_of_day(as_of)) for row in rows]
         best_clear = max((row.clear_type for row in rows if row.clear_type is not None), default=None)
@@ -880,7 +845,7 @@ async def batch_check_dan_clearance(
 
     from app.models.course import Course
 
-    course_hashes_map: list[tuple] = []
+    course_hashes_map = []
     for dan in dans:
         source_slug = dan.source_table or table_cfg.slug
         source_cfg = config.get_table_by_slug(source_slug)
@@ -894,59 +859,34 @@ async def batch_check_dan_clearance(
             )
         )
         course = course_result.scalar_one_or_none()
-        if not course or not course.md5_list:
-            continue
-        joined_md5 = "".join(m for m in course.md5_list if m)
-        sha256_list = course.sha256_list or []
-        bea_sha_list: list[str | None] | None = None
-        if (
-            sha256_list
-            and len(sha256_list) == len(course.md5_list)
-            and any(s for s in sha256_list)
-        ):
-            bea_sha_list = list(sha256_list)
-        if joined_md5 or bea_sha_list:
-            course_hashes_map.append((dan, joined_md5, bea_sha_list))
+        if course is not None and course.md5_list and any(course_hash_key(course, client) for client in ("lr2", "beatoraja")):
+            course_hashes_map.append((dan, course))
 
     if not course_hashes_map:
         return {uid: None for uid in user_ids}
 
     result = await db.execute(
-        text(f"""
-            SELECT user_id, client_type, fumen_hash_others, MAX(clear_type) AS best_clear
-            FROM user_scores us
-            WHERE user_id = ANY(:user_ids)
-              AND ({score_eligibility_sql()})
-              AND fumen_hash_others IS NOT NULL
-            GROUP BY user_id, client_type, fumen_hash_others
-        """),
-        {"user_ids": [str(uid) for uid in user_ids]},
+        select(UserScore.user_id, UserScore.client_type, UserScore.fumen_hash_others)
+        .where(
+            UserScore.user_id.in_(user_ids),
+            eligible_score(UserScore),
+            UserScore.fumen_hash_others.is_not(None),
+            UserScore.clear_type >= 2,
+        )
+        .distinct()
     )
 
-    clearance_map: dict[tuple[uuid.UUID, int], int] = {}
-    for row in result.mappings().all():
-        uid = uuid.UUID(str(row["user_id"]))
-        stored_hash = row["fumen_hash_others"] or ""
-        client = row["client_type"]
-        best_clear = row["best_clear"]
-        for i, (dan, joined_md5, bea_sha_list) in enumerate(course_hashes_map):
-            matched = False
-            if client == "lr2" and joined_md5 and stored_hash.endswith(joined_md5):
-                matched = True
-            elif judgment_family(client) == "beatoraja" and bea_sha_list:
-                matched = _partial_sha256_match(stored_hash, bea_sha_list)
-            if matched:
-                key = (uid, i)
-                if key not in clearance_map or best_clear > clearance_map[key]:
-                    clearance_map[key] = best_clear
+    clearance_map: dict[uuid.UUID, set[int]] = defaultdict(set)
+    for uid, client, stored_hash in result.all():
+        for index, (_, course) in enumerate(course_hashes_map):
+            if client != "lr2" and len(course.md5_list) != len(course.sha256_list or ()):
+                continue
+            if course_matches_hash(course, stored_hash, client):
+                clearance_map[uid].add(index)
 
     user_dans: dict[uuid.UUID, str | None] = {}
     for uid in user_ids:
-        cleared = []
-        for i, (dan, _jmd5, _bsl) in enumerate(course_hashes_map):
-            bc = clearance_map.get((uid, i))
-            if bc is not None and bc >= 2:
-                cleared.append(dan)
+        cleared = [course_hashes_map[index][0] for index in sorted(clearance_map.get(uid, ()))]
         if cleared:
             best_dan = max(cleared, key=lambda d: d.priority)
             user_dans[uid] = best_dan.dan_title
