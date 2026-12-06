@@ -2,7 +2,11 @@ from celery import Celery
 from celery.schedules import crontab
 
 from app.core.config import settings
-from app.parsers.table_fetcher import get_default_table_configs, get_update_config
+from app.parsers.table_fetcher import (
+    DEFAULT_UPDATE_SCHEDULE,
+    get_default_table_configs,
+    get_update_config,
+)
 
 UPDATE_ALL_TABLES_TASK = "app.tasks.table_updater.update_all_difficulty_tables"
 RECALCULATE_ALL_RANKINGS_TASK = "app.tasks.ranking_calculator.recalculate_all_rankings"
@@ -50,14 +54,18 @@ def _build_update_schedule(schedule_config: dict):
 
 
 def build_beat_schedule(update_config: dict, table_configs: list[dict]) -> dict:
-    """Build Celery beat schedule entries for table updates and ranking jobs."""
-    update_interval_seconds = update_config.get("update_interval_hours", 168) * 3600
-    user_update_interval_seconds = update_config.get("user_table_update_interval_hours", 168) * 3600
+    """Build Celery beat schedule entries for table updates and ranking jobs.
+
+    Long-period jobs use fixed wall-clock times in the beat timezone: an interval
+    schedule restarts whenever celery-beat is recreated on deploy, postponing the run.
+    """
+    update_schedule = update_config.get("update_schedule", DEFAULT_UPDATE_SCHEDULE)
+    user_update_schedule = update_config.get("user_table_update_schedule", DEFAULT_UPDATE_SCHEDULE)
     scheduled_slugs = _scheduled_update_slugs(table_configs)
     beat_schedule = {
         "update-difficulty-tables": {
             "task": UPDATE_ALL_TABLES_TASK,
-            "schedule": update_interval_seconds,
+            "schedule": _build_update_schedule(update_schedule),
             "kwargs": {
                 "exclude_slugs": scheduled_slugs,
                 "default_only": True,
@@ -67,7 +75,8 @@ def build_beat_schedule(update_config: dict, table_configs: list[dict]) -> dict:
         },
         "recalculate-all-rankings": {
             "task": RECALCULATE_ALL_RANKINGS_TASK,
-            "schedule": 86400,  # 24 hours
+            # After the 04:00 table updates.
+            "schedule": crontab(minute=0, hour=5),
         },
         "refresh-fumen-popularity": {
             "task": REFRESH_FUMEN_POPULARITY_TASK,
@@ -75,7 +84,7 @@ def build_beat_schedule(update_config: dict, table_configs: list[dict]) -> dict:
         },
         "rebuild-fumen-popularity-windows": {
             "task": REBUILD_FUMEN_POPULARITY_WINDOWS_TASK,
-            "schedule": 86400,
+            "schedule": crontab(minute=0, hour=4),
         },
         "rebuild-activity-ranking": {
             "task": REBUILD_ACTIVITY_RANKING_TASK,
@@ -83,7 +92,7 @@ def build_beat_schedule(update_config: dict, table_configs: list[dict]) -> dict:
         },
         "update-user-difficulty-tables": {
             "task": UPDATE_ALL_TABLES_TASK,
-            "schedule": user_update_interval_seconds,
+            "schedule": _build_update_schedule(user_update_schedule),
             "kwargs": {
                 "user_only": True,
                 "force": False,

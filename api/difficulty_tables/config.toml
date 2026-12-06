@@ -1,7 +1,7 @@
-# Auto-update interval in hours
-update_interval_hours = 168
-# Auto-update interval in hours for user-added external tables
-user_table_update_interval_hours = 168
+# Auto-update schedule for default tables without their own update_schedule
+update_schedule = { type = "weekly", day_of_week = "mon", hour = 4, minute = 0 }
+# Auto-update schedule for user-added external tables
+user_table_update_schedule = { type = "weekly", day_of_week = "mon", hour = 4, minute = 0 }
 # Timezone for fixed-time update schedules
 update_timezone = "Asia/Seoul"
 # Number of backups to retain per table
@@ -44,35 +44,35 @@ slug = "starlight"
 name = "Starlight"
 url = "https://stellabms.xyz/sr/table.html"
 site = "https://stellabms.xyz/"
-update_schedule = { type = "weekly", day_of_week = "mon", hour = 0, minute = 0 }
+update_schedule = { type = "weekly", day_of_week = "mon", hour = 4, minute = 0 }
 
 [[default_tables]]
 slug = "satellite"
 name = "Satellite"
 url = "https://stellabms.xyz/sl/table.html"
 site = "https://stellabms.xyz/"
-update_schedule = { type = "weekly", day_of_week = "mon", hour = 0, minute = 0 }
+update_schedule = { type = "weekly", day_of_week = "mon", hour = 4, minute = 0 }
 
 [[default_tables]]
 slug = "stella"
 name = "Stella"
 url = "https://stellabms.xyz/st/table.html"
 site = "https://stellabms.xyz/"
-update_schedule = { type = "weekly", day_of_week = "mon", hour = 0, minute = 0 }
+update_schedule = { type = "weekly", day_of_week = "mon", hour = 4, minute = 0 }
 
 [[default_tables]]
 slug = "solar"
 name = "Solar"
 url = "https://stellabms.xyz/so/table.html"
 site = "https://stellabms.xyz/"
-update_schedule = { type = "weekly", day_of_week = "mon", hour = 0, minute = 0 }
+update_schedule = { type = "weekly", day_of_week = "mon", hour = 4, minute = 0 }
 
 [[default_tables]]
 slug = "supernova"
 name = "Supernova"
 url = "https://stellabms.xyz/sn/table.html"
 site = "https://stellabms.xyz/"
-update_schedule = { type = "weekly", day_of_week = "mon", hour = 0, minute = 0 }
+update_schedule = { type = "weekly", day_of_week = "mon", hour = 4, minute = 0 }
 
 [[default_tables]]
 slug = "5aery"

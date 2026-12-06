@@ -316,12 +316,15 @@ def get_default_table_configs() -> list[dict]:
     return _load_config().get("default_tables", [])
 
 
+DEFAULT_UPDATE_SCHEDULE = {"type": "weekly", "day_of_week": "mon", "hour": 4, "minute": 0}
+
+
 def get_update_config() -> dict:
     """Return update-related settings from config.toml."""
     config = _load_config()
     return {
-        "update_interval_hours": config.get("update_interval_hours", 24),
-        "user_table_update_interval_hours": config.get("user_table_update_interval_hours", 168),
+        "update_schedule": config.get("update_schedule", dict(DEFAULT_UPDATE_SCHEDULE)),
+        "user_table_update_schedule": config.get("user_table_update_schedule", dict(DEFAULT_UPDATE_SCHEDULE)),
         "update_timezone": config.get("update_timezone", "Asia/Seoul"),
         "backup_count": config.get("backup_count", 3),
         "min_request_interval_hours": config.get("min_request_interval_hours", 6),
