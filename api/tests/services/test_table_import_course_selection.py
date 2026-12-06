@@ -7,6 +7,7 @@ import pytest
 
 from app.models.course import Course
 from app.services.table_import import (
+    _fill_sha256_lists_for_courses,
     _group_key,
     _hash_list_key,
     select_active,
@@ -109,6 +110,48 @@ def test_group_key_falls_back_to_sha256_when_md5_missing() -> None:
     a = FakeCourse("A", [], [], sha256_list=["s1", "s2"])
     b = FakeCourse("B", [], ["no_speed"], sha256_list=["s1", "s2"])
     assert _group_key(a) == _group_key(b)
+
+
+@pytest.mark.asyncio
+async def test_sha_only_course_backfill_enables_lr2_matching() -> None:
+    from app.utils.course_hashes import course_matches_hash
+
+    md5s = [letter * 32 for letter in "abcd"]
+    shas = [letter * 64 for letter in "abcd"]
+    course = FakeCourse("SHA only", [], [], shas)
+
+    class HashLookup:
+        async def execute(self, statement):
+            return _ScalarRows([(sha, md5) for md5, sha in zip(md5s, shas, strict=True)])
+
+    await _fill_sha256_lists_for_courses(HashLookup(), [course])
+
+    assert course.md5_list == md5s
+    assert course_matches_hash(course, "e" * 32 + "".join(md5s), "lr2")
+
+
+@pytest.mark.asyncio
+async def test_sha_only_header_reimport_keeps_the_course_id_after_md5_backfill() -> None:
+    md5s = [letter * 32 for letter in "ab"]
+    shas = [letter * 64 for letter in "ab"]
+
+    class ImportDb(_FakeDb):
+        async def execute(self, statement):
+            if statement.column_descriptions[0]["entity"] is Course:
+                return await super().execute(statement)
+            return _ScalarRows(list(zip(shas, md5s, strict=True)))
+
+    db = ImportDb()
+    table_id = uuid.uuid4()
+    payload = [{"name": "SHA only", "sha256_list": shas}]
+    await upsert_courses(db, table_id, payload)
+    course_id = db.rows[0].id
+    assert db.rows[0].md5_list == md5s
+
+    result = await upsert_courses(db, table_id, payload)
+
+    assert result == {"inserted": 0, "updated": 1, "deactivated": 0}
+    assert [row.id for row in db.rows] == [course_id]
 
 
 @pytest.mark.asyncio

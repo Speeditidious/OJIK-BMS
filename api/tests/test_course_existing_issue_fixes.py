@@ -1,11 +1,13 @@
 """Regression coverage for course recognition and first-clear activity."""
 
 import uuid
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
 
 from app.models.score import UserScore
+from app.routers import analysis, goals
 from app.services.ranking_calculator import (
     batch_check_dan_clearance,
     check_dan_clearance,
@@ -37,3 +39,40 @@ async def test_dan_rejects_unknown_stage_then_matches_complete_order(db_session)
         await db_session.flush()
         assert await batch_check_dan_clearance({user_id}, table, config, db_session) == {user_id: expected}
         assert await check_dan_clearance(user_id, table, config, db_session) == expected
+
+
+@pytest.mark.asyncio
+async def test_sha_only_course_is_recognized_and_reports_four_stages(db_session, monkeypatch):
+    from app.models.difficulty_table import DifficultyTable
+    from tests.test_bmz_parity import _untyped_table
+
+    sha = [letter * 64 for letter in "abcd"]
+    course = await _add_course(db_session, sha256_list=sha)
+    user = SimpleNamespace(id=uuid.uuid4(), first_synced_at={})
+    db_session.add(UserScore(
+        id=uuid.uuid4(), user_id=user.id, client_type="beatoraja",
+        fumen_hash_others="".join(sha), clear_type=5,
+        recorded_at=datetime(2026, 12, 1, tzinfo=UTC),
+    ))
+    await db_session.flush()
+    activity = await _activity(db_session, user)
+    assert [(row["course_name"], row["song_count"]) for row in activity] == [(course.name, 4)]
+
+    table, config = _config(course)
+    assert await check_dan_clearance(user.id, table, config, db_session) == "Dan"
+    assert await batch_check_dan_clearance({user.id}, table, config, db_session) == {user.id: "Dan"}
+
+    await _untyped_table(db_session, DifficultyTable)
+
+    async def default_client(*_):
+        return "beatoraja"
+
+    monkeypatch.setattr(goals, "_resolve_default_client_type", default_client)
+    response = await goals.list_target_courses(current_user=user, db=db_session)
+    assert [(row["chart_count"], row["clear_type"]) for row in response["courses"]] == [(4, 5)]
+
+
+async def _activity(db, user):
+    return await analysis.get_course_activity(
+        year=None, days=None, date=None, client_type=None, user_id=None, current_user=user, db=db,
+    )

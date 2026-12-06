@@ -14,12 +14,12 @@ def course_hash_key(course: Any, client_type: str) -> str | None:
     """Build the ordered key only if the client's entire stage list is known."""
     family = judgment_family(client_type)
     if family == "lr2":
-        hashes = [value for value in (course.md5_list or ()) if value]
+        hashes = course.md5_list or ()
     elif family == "beatoraja":
         hashes = course.sha256_list or ()
     else:
         return None
-    if not hashes or not all(hashes):
+    if not hashes or len(hashes) != course_stage_count(course) or not all(hashes):
         return None
     return "".join(hashes)
 

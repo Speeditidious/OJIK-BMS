@@ -672,13 +672,13 @@ async def check_dan_clearance(
             )
         )
         course = course_result.scalar_one_or_none()
-        if course is None or not course.md5_list:
+        if course is None:
             continue
 
         conditions = []
         for client in ("lr2", "beatoraja", "bmz"):
             key = course_hash_key(course, "bmz_beatoraja" if client == "bmz" else client)
-            if key and (client == "lr2" or len(course.md5_list) == len(course.sha256_list or ())):
+            if key:
                 conditions.append(and_(
                     score_client_filter(UserScore.client_type, client),
                     match_course_hash_key(UserScore.fumen_hash_others, key, client),
@@ -859,7 +859,7 @@ async def batch_check_dan_clearance(
             )
         )
         course = course_result.scalar_one_or_none()
-        if course is not None and course.md5_list and any(course_hash_key(course, client) for client in ("lr2", "beatoraja")):
+        if course is not None and any(course_hash_key(course, client) for client in ("lr2", "beatoraja")):
             course_hashes_map.append((dan, course))
 
     if not course_hashes_map:
@@ -879,8 +879,6 @@ async def batch_check_dan_clearance(
     clearance_map: dict[uuid.UUID, set[int]] = defaultdict(set)
     for uid, client, stored_hash in result.all():
         for index, (_, course) in enumerate(course_hashes_map):
-            if client != "lr2" and len(course.md5_list) != len(course.sha256_list or ()):
-                continue
             if course_matches_hash(course, stored_hash, client):
                 clearance_map[uid].add(index)
 

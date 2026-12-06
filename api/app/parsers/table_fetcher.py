@@ -84,10 +84,11 @@ def _parse_courses_from_header(header: dict) -> list[dict[str, Any]]:
     """
     courses: list[dict[str, Any]] = []
 
-    def _hash_list(values: Any) -> list[str]:
+    def _hash_list(values: Any) -> list[str | None]:
         if not isinstance(values, list):
             return []
-        return [str(value).strip().lower() for value in values if str(value).strip()]
+        normalized = [(value.strip().lower() or None) if isinstance(value, str) else None for value in values]
+        return normalized if any(normalized) else []
 
     def _constraint_list(values: Any) -> list[str]:
         if not isinstance(values, list):

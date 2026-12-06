@@ -65,9 +65,9 @@ def test_bmz_arrangement_requires_recognized_seed_scheme():
 
 def test_bmz_courses_match_sha256_sequences():
     """BMZ aggregate course hashes match their ordered SHA256 stage hashes."""
-    course = SimpleNamespace(sha256_list=['a'*64,'b'*64], md5_list=['c'*32])
+    course = SimpleNamespace(sha256_list=['a'*64,'b'*64], md5_list=['c'*32, None])
     assert match_course_from_hash([course], 'a'*64+'b'*64, 'bmz_lr2oraja') is course
-    assert match_course_from_hash([course], 'c'*32, 'lr2') is course
+    assert match_course_from_hash([course], 'c'*32, 'lr2') is None
 
 
 @pytest.mark.asyncio
@@ -166,9 +166,14 @@ def test_weaker_legacy_score_does_not_mix_a_bmz_only_source():
 @pytest.mark.asyncio
 async def test_new_bmz_metadata_accepts_same_batch_lr2_minimum_bpm():
     """LR2 fills the omitted minimum BPM before a new BMZ row is inserted."""
-    from app.routers.fumens import FumenDetailItem, FumenDetailSyncRequest, sync_fumen_details
-    from tests.test_fumen_keymode_sync import _make_mock_db, _make_user
     from sqlalchemy.dialects import postgresql
+
+    from app.routers.fumens import (
+        FumenDetailItem,
+        FumenDetailSyncRequest,
+        sync_fumen_details,
+    )
+    from tests.test_fumen_keymode_sync import _make_mock_db, _make_user
     db = _make_mock_db()
     execute = db.execute
     inserted = []

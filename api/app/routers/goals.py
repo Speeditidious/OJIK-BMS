@@ -40,6 +40,7 @@ from app.services.ranking_calculator import _song_rating as _rate_chart
 from app.services.ranking_config import get_effective_dans, get_ranking_config
 from app.services.table_level_order import split_table_level_order
 from app.utils.client_types import BMZ_SCORE_CLIENT_TYPES, eligible_score
+from app.utils.course_hashes import course_stage_count
 
 router = APIRouter(prefix="/goals", tags=["goals"])
 
@@ -495,7 +496,7 @@ async def list_target_courses(
                 "table_slug": table_slug,
                 "site_supported_table_slug": site_supported_table_slugs[0] if site_supported_table_slugs else None,
                 "site_supported_table_slugs": site_supported_table_slugs,
-                "chart_count": len(course.md5_list or []),
+                "chart_count": course_stage_count(course),
                 "is_active": bool(course.is_active),
                 "clear_type": baseline.clear_type,
                 "min_bp": baseline.min_bp,

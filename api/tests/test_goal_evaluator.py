@@ -33,7 +33,6 @@ from app.services.goal_evaluator import (
     validate_goal_target,
 )
 
-
 # ── DB fixture ───────────────────────────────────────────────────────────────
 
 @pytest_asyncio.fixture
@@ -107,8 +106,8 @@ async def db_session():
         ):
             await conn.execute(sa.text(ddl))
 
-    Session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False, autoflush=False)
-    async with Session() as session:
+    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False, autoflush=False)
+    async with session_factory() as session:
         yield session
         await session.rollback()
     await engine.dispose()
@@ -427,13 +426,8 @@ async def test_course_baseline_lr2_suffix_match(db_session: AsyncSession):
 
 
 @pytest.mark.asyncio
-async def test_course_baseline_lr2_md5_list_with_hole_still_matches(db_session: AsyncSession):
-    """`match_course_from_hash` (score_row_detail.py) is deliberately lenient
-    for lr2: it drops falsy/None entries from md5_list before joining, and
-    still matches as long as at least one truthy value remains — per
-    table_import.py, per-stage md5/sha256 entries can legitimately be None.
-    `_course_hash_condition` must mirror this exactly, not reject the whole
-    course just because one stage's md5 is missing."""
+async def test_course_baseline_lr2_md5_list_with_hole_cannot_match(db_session: AsyncSession):
+    """An unknown stage makes an LR2 course hash unusable."""
     user_id = _uid()
     course_id = _uid()
     md5_a, md5_b = "m" * 32, "n" * 32
@@ -446,8 +440,7 @@ async def test_course_baseline_lr2_md5_list_with_hole_still_matches(db_session: 
 
     baseline = await compute_course_baseline(db_session, user_id, "lr2", course_id)
 
-    assert baseline.clear_type == 5
-    assert baseline.rate == 60.0
+    assert baseline == GoalBaseline(None, None, None, None)
 
 
 @pytest.mark.asyncio

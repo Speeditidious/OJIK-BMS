@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
+from itertools import zip_longest
 from typing import TYPE_CHECKING, Any
 
 from app.utils.text_normalization import normalize_display_text
@@ -346,50 +347,58 @@ async def _backfill_user_scores_for_hashes(
         )
 
 
-async def _build_sha256_list(db: AsyncSession, md5_list: list) -> list:
-    """Build a sha256 list parallel to md5_list.
-
-    Queries the fumens table first (fast path), then falls back to
-    user_scores for any md5 still missing a sha256. This covers cases
-    where fumens.sha256 was never populated from a table header (LR2-only
-    tables), but a Beatoraja user has synced a (fumen_sha256, fumen_md5)
-    pair that supplies the mapping.
-
-    Returns:
-        List of same length as md5_list. Unknown positions are None.
-    """
+async def _lookup_course_hash_pairs(
+    db: AsyncSession, hashes: set[str], *, source: str,
+) -> dict[str, str]:
+    """Resolve hash pairs from fumens and use scores for missing pairs."""
     from sqlalchemy import select
 
     from app.models.fumen import Fumen
     from app.models.score import UserScore
 
-    non_null_md5s = [m for m in md5_list if m]
-    if not non_null_md5s:
-        return [None] * len(md5_list)
-
-    # 1) Primary: fumens table
-    fumens_result = await db.execute(
-        select(Fumen.md5, Fumen.sha256).where(
-            Fumen.md5.in_(non_null_md5s),
-            Fumen.sha256.isnot(None),
+    if not hashes:
+        return {}
+    destination = "sha256" if source == "md5" else "md5"
+    fumen_source, fumen_destination = getattr(Fumen, source), getattr(Fumen, destination)
+    score_source = getattr(UserScore, f"fumen_{source}")
+    score_destination = getattr(UserScore, f"fumen_{destination}")
+    pairs = {}
+    for source_column, destination_column in (
+        (fumen_source, fumen_destination), (score_source, score_destination),
+    ):
+        missing = hashes - pairs.keys()
+        if not missing:
+            break
+        result = await db.execute(
+            select(source_column, destination_column)
+            .where(source_column.in_(sorted(missing)), destination_column.is_not(None))
+            .order_by(source_column, destination_column)
         )
-    )
-    md5_to_sha256: dict[str, str] = {row.md5: row.sha256 for row in fumens_result.all()}
+        for source_hash, target_hash in result.all():
+            if target_hash:
+                pairs.setdefault(source_hash, target_hash)
+    return pairs
 
-    # 2) Fallback: user_scores for any md5 still missing sha256
-    missing = [m for m in non_null_md5s if m not in md5_to_sha256]
-    if missing:
-        scores_result = await db.execute(
-            select(UserScore.fumen_md5, UserScore.fumen_sha256).where(
-                UserScore.fumen_md5.in_(missing),
-                UserScore.fumen_sha256.isnot(None),
-            )
-        )
-        for row in scores_result.all():
-            if row.fumen_md5 not in md5_to_sha256:
-                md5_to_sha256[row.fumen_md5] = row.fumen_sha256
 
-    return [md5_to_sha256.get(m) if m else None for m in md5_list]
+def _fill_hash_slots(source_hashes, existing_hashes, pairs):
+    return [
+        existing or pairs.get(source)
+        for source, existing in zip_longest(source_hashes, existing_hashes, fillvalue=None)
+    ]
+
+
+def _missing_hash_pairs(source_hashes, existing_hashes) -> set[str]:
+    return {
+        source for source, existing in zip_longest(source_hashes, existing_hashes, fillvalue=None)
+        if source and not existing
+    }
+
+
+async def _build_sha256_list(db: AsyncSession, md5_list: list) -> list:
+    """Preserve existing SHA-256 slots and fill unknown slots from MD5 pairs."""
+    existing = []
+    pairs = await _lookup_course_hash_pairs(db, _missing_hash_pairs(md5_list, existing), source="md5")
+    return _fill_hash_slots(md5_list, existing, pairs)
 
 
 CATEGORY_ORDER = ["layout", "ln", "gauge", "judge", "speed"]
@@ -405,7 +414,7 @@ NEGATIVE_CATEGORIES = {"speed"}
 
 def _hash_list_key(values: list[str | None]) -> tuple[str, ...]:
     """Return a normalized ordered hash-list key."""
-    return tuple(str(value).strip().lower() for value in values if str(value).strip())
+    return tuple(value or "" for value in _normalize_hash_values(values))
 
 
 def _normalize_constraint(values: Any) -> list[str]:
@@ -424,10 +433,11 @@ def _normalize_constraint(values: Any) -> list[str]:
     return normalized
 
 
-def _normalize_hash_values(values: Any) -> list[str]:
+def _normalize_hash_values(values: Any) -> list[str | None]:
     if not isinstance(values, list):
         return []
-    return [str(value).strip().lower() for value in values if str(value).strip()]
+    normalized = [(value.strip().lower() or None) if isinstance(value, str) else None for value in values]
+    return normalized if any(normalized) else []
 
 
 def _normalize_course_payload(raw: dict[str, Any]) -> dict[str, Any] | None:
@@ -534,48 +544,20 @@ def select_active(group: list[Any]) -> Any:
 
 
 async def _fill_sha256_lists_for_courses(db: AsyncSession, courses: list[Any]) -> None:
-    """Fill active course sha256 lists with one fumens query and one score fallback query."""
-    from sqlalchemy import select
-
-    from app.models.fumen import Fumen
-    from app.models.score import UserScore
-
-    md5s = sorted(
-        {
-            md5
-            for course in courses
-            for md5 in _normalize_hash_values(course.md5_list or [])
-        }
-    )
-    if not md5s:
-        return
-
-    fumens_result = await db.execute(
-        select(Fumen.md5, Fumen.sha256).where(
-            Fumen.md5.in_(md5s),
-            Fumen.sha256.isnot(None),
-        )
-    )
-    md5_to_sha256: dict[str, str] = {
-        row.md5: row.sha256 for row in fumens_result.all() if row.md5 and row.sha256
-    }
-
-    missing = [md5 for md5 in md5s if md5 not in md5_to_sha256]
-    if missing:
-        scores_result = await db.execute(
-            select(UserScore.fumen_md5, UserScore.fumen_sha256).where(
-                UserScore.fumen_md5.in_(missing),
-                UserScore.fumen_sha256.isnot(None),
-            )
-        )
-        for row in scores_result.all():
-            if row.fumen_md5 and row.fumen_sha256 and row.fumen_md5 not in md5_to_sha256:
-                md5_to_sha256[row.fumen_md5] = row.fumen_sha256
-
-    for course in courses:
-        md5_list = _normalize_hash_values(course.md5_list or [])
-        if md5_list:
-            course.sha256_list = [md5_to_sha256.get(md5) for md5 in md5_list]
+    """Fill missing hash slots in both directions while preserving header values."""
+    records = [
+        (course, _normalize_hash_values(course.md5_list), _normalize_hash_values(course.sha256_list))
+        for course in courses
+    ]
+    wanted_sha256 = {value for _, md5, _ in records for value in md5 if value}
+    wanted_md5 = set().union(*(_missing_hash_pairs(sha, md5) for _, md5, sha in records))
+    sha_pairs = await _lookup_course_hash_pairs(db, wanted_sha256, source="md5")
+    md5_pairs = await _lookup_course_hash_pairs(db, wanted_md5, source="sha256")
+    for course, md5, sha in records:
+        if md5 and (not sha or len(md5) != len(sha) or not all(sha)):
+            course.sha256_list = [sha_pairs.get(value) for value in md5]
+        if sha:
+            course.md5_list = _fill_hash_slots(sha, md5, md5_pairs)
 
 
 async def upsert_courses(
@@ -610,12 +592,19 @@ async def upsert_courses(
         if normalized is not None:
             incoming_by_key[_course_payload_key(normalized)] = normalized
 
+    # A SHA-only header may have acquired MD5s on its previous import.
+    sha_aliases = {
+        (row.name, "sha256", _hash_list_key(row.sha256_list or []), tuple(sorted(row.constraint or []))): key
+        for key, row in existing.items() if row.sha256_list
+    }
     inserted = 0
     updated = 0
     deactivated = 0
     seen_keys: set[tuple[Any, ...]] = set()
 
     for key, course_data in incoming_by_key.items():
+        if key[1] == "sha256" and key not in existing:
+            key = sha_aliases.get(key, key)
         seen_keys.add(key)
         md5_list = course_data["md5_list"]
         sha256_list_from_header = course_data["sha256_list"] or None
@@ -638,9 +627,15 @@ async def upsert_courses(
             else:
                 course = existing[key]
             course.name = course_data["name"]
-            course.md5_list = md5_list
-            if sha256_list_from_header or not md5_list:
-                course.sha256_list = sha256_list_from_header
+            if md5_list:
+                course.md5_list = md5_list
+            if sha256_list_from_header:
+                previous_sha256 = course.sha256_list or []
+                course.sha256_list = [
+                    header_hash or (previous_sha256[index] if index < len(previous_sha256) else None)
+                    for index, header_hash in enumerate(sha256_list_from_header)
+                ]
+
             course.constraint = course_constraint
             course.is_active = True
             course.synced_at = datetime.now(UTC)
@@ -672,6 +667,7 @@ async def upsert_courses(
 
     await db.flush()
 
+    await _fill_sha256_lists_for_courses(db, [existing[key] for key in seen_keys])
     active_rows = [course for course in existing.values() if course.is_active]
     grouped: dict[tuple[str, tuple[str, ...]], list[Course]] = {}
     for course in active_rows:
@@ -686,10 +682,6 @@ async def upsert_courses(
                 course.is_active = False
                 deactivated += 1
 
-    await db.flush()
-
-    active_after_selection = [course for course in active_rows if course.is_active]
-    await _fill_sha256_lists_for_courses(db, active_after_selection)
     await db.flush()
 
     return {

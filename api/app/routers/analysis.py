@@ -76,6 +76,11 @@ from app.utils.client_types import (
     score_event_sort_key,
     stats_client_type,
 )
+from app.utils.course_hashes import (
+    course_hash_key,
+    course_stage_count,
+    match_course_hash_key,
+)
 from app.utils.course_notes import course_notes_total
 from app.utils.score_rank import max_minus_score, notes_from_judgments
 
@@ -1704,48 +1709,14 @@ async def get_course_activity(
     )
     rows = result.all()
 
-    # Build course lookup indexes from active courses for hash matching.
-    # LR2:       fumen_hash_others endswith concat(md5_list)
-    # Beatoraja: fumen_hash_others == concat(sha256_list)  (only when sha256_list has no nulls)
-    courses_result = await db.execute(
-        select(Course).where(Course.is_active.is_(True))
-    )
-    all_courses = courses_result.scalars().all()
-
-    # md5_concat → course (for LR2 suffix matching)
-    lr2_course_index: dict[str, Course] = {}
-    # sha256_concat → course (for Beatoraja exact matching)
-    bea_course_index: dict[str, Course] = {}
-    for c in all_courses:
-        md5_list: list = c.md5_list or []
-        if md5_list:
-            joined_md5 = "".join(m for m in md5_list if m)
-            if joined_md5:
-                lr2_course_index[joined_md5] = c
-        sha256_list: list = c.sha256_list or []
-        # Only index when sha256_list is complete (no nulls) and matches md5_list length
-        if sha256_list and None not in sha256_list and len(sha256_list) == len(md5_list):
-            joined_sha256 = "".join(sha256_list)
-            if joined_sha256:
-                bea_course_index[joined_sha256] = c
-
-    def _match_course(hash_val: str, client: str) -> Course | None:
-        if not hash_val:
-            return None
-        if client == "lr2":
-            for joined_md5, course in lr2_course_index.items():
-                if hash_val.endswith(joined_md5):
-                    return course
-        elif judgment_family(client) == "beatoraja":
-            return bea_course_index.get(hash_val)
-        return None
+    lr2_index, bea_index, _ = await _build_course_indexes(db)
 
     out = []
     for e, actual_clear_type in rows:
         ts = e.recorded_at or e.synced_at
         if ts is None:
             continue
-        course = _match_course(e.fumen_hash_others or "", e.client_type or "")
+        course = _match_course_from_indexes(e.fumen_hash_others or "", e.client_type or "", lr2_index, bea_index)
         if course is None:
             continue
         out.append({
@@ -1755,7 +1726,7 @@ async def get_course_activity(
             "client_type": e.client_type,
             "course_name": course.name,
             "dan_title": course.dan_title,
-            "song_count": len(course.md5_list),
+            "song_count": course_stage_count(course),
         })
     return out
 
@@ -2149,22 +2120,15 @@ async def get_table_clear_distribution(
 
 async def _build_course_indexes(db: AsyncSession) -> tuple[dict, dict, list]:
     """Build md5-concat and sha256-concat lookup indexes for course matching."""
-    from app.models.course import Course
     courses_result = await db.execute(select(Course).where(Course.is_active.is_(True)))
     all_courses = courses_result.scalars().all()
     lr2_index: dict[str, Any] = {}
     bea_index: dict[str, Any] = {}
-    for c in all_courses:
-        md5_list: list = c.md5_list or []
-        if md5_list:
-            joined = "".join(m for m in md5_list if m)
-            if joined:
-                lr2_index[joined] = c
-        sha256_list: list = c.sha256_list or []
-        if sha256_list and None not in sha256_list and len(sha256_list) == len(md5_list):
-            joined = "".join(sha256_list)
-            if joined:
-                bea_index[joined] = c
+    for course in all_courses:
+        for client, index in (("lr2", lr2_index), ("beatoraja", bea_index)):
+            key = course_hash_key(course, client)
+            if key:
+                index[key] = course
     return lr2_index, bea_index, all_courses
 
 
@@ -2173,7 +2137,7 @@ def _match_course_from_indexes(hash_val: str, client: str, lr2_idx: dict, bea_id
         return None
     if client == "lr2":
         for joined_md5, course in lr2_idx.items():
-            if hash_val.endswith(joined_md5):
+            if match_course_hash_key(hash_val, joined_md5, client):
                 return course
     elif judgment_family(client) == "beatoraja":
         return bea_idx.get(hash_val)
