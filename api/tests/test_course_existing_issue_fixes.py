@@ -76,3 +76,23 @@ async def _activity(db, user):
     return await analysis.get_course_activity(
         year=None, days=None, date=None, client_type=None, user_id=None, current_user=user, db=db,
     )
+
+
+@pytest.mark.parametrize(
+    ("client", "same_day", "expected"), [("beatoraja", True, 5), ("lr2", True, 5), ("lr2", False, 3)],
+)
+@pytest.mark.asyncio
+async def test_first_course_clear_uses_best_lamp_in_earliest_tie(db_session, client, same_day, expected):
+    md5, sha = "a" * 32, "b" * 64
+    await _add_course(db_session, md5_list=[md5], sha256_list=[sha])
+    user = SimpleNamespace(id=uuid.uuid4(), first_synced_at={})
+    for index, (day, lamp) in enumerate([(1, 3), (1 if same_day else 2, 5)], start=1):
+        ts = datetime(2026, 12, day, tzinfo=UTC)
+        db_session.add(UserScore(
+            id=uuid.UUID(int=index), user_id=user.id, client_type=client,
+            fumen_hash_others=md5 if client == "lr2" else sha, clear_type=lamp,
+            recorded_at=None if client == "lr2" else ts, synced_at=ts,
+        ))
+    await db_session.flush()
+    rows = await _activity(db_session, user)
+    assert [(row["date"], row["clear_type"]) for row in rows] == [("2026-12-01", expected)]

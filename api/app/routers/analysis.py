@@ -1705,14 +1705,21 @@ async def get_course_activity(
     result = await db.execute(
         select(UserScore, event_clear_type.label("event_clear_type"))
         .where(*filters)
-        .order_by(effective_ts.asc(), score_event_order_sql(UserScore.options).asc())
+        .order_by(effective_ts, score_event_order_sql(UserScore.options), UserScore.id)
     )
-    rows = result.all()
+    first_clear_groups: dict[tuple[str, str], list] = {}
+    for row, clear_type in result.all():
+        # The earlier-clear predicate already limits each group to its first timestamp and event order.
+        first_clear_groups.setdefault((row.fumen_hash_others, row.client_type), []).append((row, clear_type))
 
     lr2_index, bea_index, _ = await _build_course_indexes(db)
 
     out = []
-    for e, actual_clear_type in rows:
+    for tied in first_clear_groups.values():
+        e = tied[0][0]
+        actual_clear_type = max(clear for _, clear in tied)
+        exscore = max((row.exscore for row, _ in tied if row.exscore is not None), default=None)
+        rate = max((row.rate for row, _ in tied if row.rate is not None), default=None)
         ts = e.recorded_at or e.synced_at
         if ts is None:
             continue
@@ -1722,7 +1729,7 @@ async def get_course_activity(
         out.append({
             "date": ts.strftime("%Y-%m-%d"),
             "course_hash": e.fumen_hash_others,
-            "clear_type": display_clear_type(actual_clear_type, exscore=e.exscore, rate=e.rate),
+            "clear_type": display_clear_type(actual_clear_type, exscore=exscore, rate=rate),
             "client_type": e.client_type,
             "course_name": course.name,
             "dan_title": course.dan_title,
