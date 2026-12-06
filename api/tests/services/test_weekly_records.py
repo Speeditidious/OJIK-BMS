@@ -1,11 +1,10 @@
-from datetime import datetime, timezone, timedelta
-from types import SimpleNamespace
 import uuid
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 from app.services.weekly_records import CANDIDATE_SORT_KEYS, evaluate_user_records
 
-
-START = datetime(2026, 6, 8, 0, 0, tzinfo=timezone.utc)
+START = datetime(2026, 6, 8, 0, 0, tzinfo=UTC)
 END = START + timedelta(days=7)
 
 
@@ -67,7 +66,7 @@ def test_lower_clear_type_with_higher_exscore_shows_only_exscore_delta():
     assert rec.improvement.exscore_delta == 200
 
 
-def test_baseline_is_latest_pre_window_record_not_pre_window_best():
+def test_baseline_is_the_cumulative_pre_window_best():
     rows = {
         "u1": [
             _row(5, 1600, START - timedelta(days=30)),
@@ -78,9 +77,10 @@ def test_baseline_is_latest_pre_window_record_not_pre_window_best():
     result = evaluate_user_records(rows, START, END)
     rec = result["u1"]
     assert rec.baseline is not None
-    assert rec.baseline.clear_type == 4
-    assert rec.baseline.exscore == 1500
-    assert rec.improvement.exscore_delta == 50
+    assert rec.baseline.clear_type == 5
+    assert rec.baseline.exscore == 1600
+    assert rec.improvement.exscore_delta is None
+    assert not rec.improved
 
 
 def test_user_not_played_in_window_is_excluded():
@@ -119,12 +119,13 @@ def test_bp_rate_rank_improvements_are_reported():
 def test_user_record_carries_score_id_options_client_type_play_count():
     """UserRecord exposes best_row's score_id/options/client_type/play_count for the row + detail."""
     import uuid
-    from datetime import datetime, timezone
+    from datetime import datetime
     from types import SimpleNamespace
+
     from app.services.weekly_records import evaluate_user_records
 
-    start = datetime(2026, 6, 9, tzinfo=timezone.utc)
-    end   = datetime(2026, 6, 16, tzinfo=timezone.utc)
+    start = datetime(2026, 6, 9, tzinfo=UTC)
+    end   = datetime(2026, 6, 16, tzinfo=UTC)
 
     sid = uuid.uuid4()
     score = SimpleNamespace(
@@ -138,7 +139,7 @@ def test_user_record_carries_score_id_options_client_type_play_count():
         play_count=7,
         options={"op_best": 12},
         client_type="lr2",
-        recorded_at=datetime(2026, 6, 12, tzinfo=timezone.utc),
+        recorded_at=datetime(2026, 6, 12, tzinfo=UTC),
         synced_at=None,
     )
     result = evaluate_user_records({"u1": [score]}, start, end)
@@ -151,7 +152,7 @@ def test_user_record_carries_score_id_options_client_type_play_count():
 
 
 def test_user_record_separates_display_best_from_weekly_detail_record():
-    """Detail rows should open the score achieved during the weekly period."""
+    """The compatibility score ID still identifies a score in the weekly period."""
     older_best_id = uuid.uuid4()
     weekly_id = uuid.uuid4()
     rows = {

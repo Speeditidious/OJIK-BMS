@@ -5,9 +5,9 @@ baselines and states that no stored row explains stand for earlier local state o
 a source-proven native aggregate. They exercise generic server separation of state
 from events. Only rows whose provenance declares imports model them.
 """
+import uuid
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
-import uuid
 
 import pytest
 import sqlalchemy as sa
@@ -19,7 +19,13 @@ from app.services import ranking_dashboard, rating_derived_data
 from app.services.weekly_records import evaluate_user_records
 from app.utils.client_types import eligible_score
 from tests.test_bmz_import_events import _analysis_tables, _sync_bmz
-from tests.test_sync_goal_achievement import _add_goal, _goal_status, db_session  # noqa: F401
+from tests.test_sync_goal_achievement import (  # noqa: F401
+    _add_goal,
+    _goal_status,
+)
+from tests.test_sync_goal_achievement import (
+    db_session as db_session,
+)
 
 SHA = "a" * 64
 ACCEPTED_BEST = {"clear_type": 5, "exscore": 150, "notes": 100, "min_bp": 5, "max_combo": 90, "play_count": 1, "clear_count": 1}
@@ -148,6 +154,7 @@ async def test_same_day_prefetch_never_offers_a_pure_import_as_merge_target(db_s
 async def test_stored_pure_import_is_absent_from_every_state_read(db_session, options):
     """Existing rows stay stored but contribute no best, lamp or baseline."""
     from fastapi import HTTPException
+
     from app.routers.analysis import get_grade_distribution
     from app.routers.scores import get_fumen_row_detail
     from app.routers.sync import _fetch_current_bests
@@ -273,21 +280,22 @@ def _weekly_row(day, options, clear=5, exscore=150, rate=75.0):
 
 
 @pytest.mark.parametrize("trailing", [False, True])
-def test_weekly_record_shows_accepted_best_without_inherited_achievement(trailing):
-    """The leaderboard keeps the best, but an inherited value is not this week's record."""
+def test_weekly_record_compares_cumulative_state_at_week_boundaries(trailing):
+    """The leaderboard shows all-time bests and the weekly comparison stops at the cutoff."""
     earlier = _weekly_row(10, _options(None, FAILED_PLAY, order=2), clear=1, exscore=50, rate=25.0)
     play = _options({**FAILED_PLAY, "play_count": 1} if trailing else ACCEPTED_BEST, FAILED_PLAY,
                     {**FAILED_PLAY, "play_count": 2} if trailing else None)
     records = evaluate_user_records({"u": [earlier, _weekly_row(21, play)]}, datetime(2026, 11, 16, tzinfo=UTC), datetime(2026, 11, 23, tzinfo=UTC))
     assert (records["u"].best_clear_type, records["u"].best_exscore) == (5, 150)
-    assert records["u"].improved is False
+    assert records["u"].improved is (not trailing)
     assert (records["u"].weekly_best.clear_type, records["u"].weekly_best.exscore) == ((1, 50) if trailing else (5, 150))
 
 
 def test_weekly_record_reports_a_real_native_gain_against_the_baseline():
     native = {"clear_type": 6, "exscore": 160, "notes": 100, "min_bp": 2}
     row = _weekly_row(21, _options(ACCEPTED_BEST, native), clear=6, exscore=160, rate=80.0)
-    record = evaluate_user_records({"u": [row]}, datetime(2026, 11, 16, tzinfo=UTC), datetime(2026, 11, 23, tzinfo=UTC))["u"]
+    earlier = _weekly_row(10, None)
+    record = evaluate_user_records({"u": [earlier, row]}, datetime(2026, 11, 16, tzinfo=UTC), datetime(2026, 11, 23, tzinfo=UTC))["u"]
     assert record.improved is True
     assert record.improvement.is_first_record is False
     assert record.improvement.clear_type_changed is True
@@ -428,12 +436,13 @@ async def test_rating_history_applies_each_state_on_its_own_date(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_weekly_baseline_ignores_state_learned_during_the_week():
-    """A legacy-style comparison against an older play uses that play's state before the week."""
+    """A state learned during the week is included at week end only."""
     earlier = _weekly_row(10, {**_options(None, FAILED_PLAY, {**FAILED_PLAY}, order=2), "bmz_state_history": [{**HARD_STATE, "at": _at(18)}]})
     native = {"clear_type": 5, "exscore": 150, "notes": 100, "min_bp": 5}
     play = _weekly_row(21, _options(HARD_STATE, native))
     record = evaluate_user_records({"u": [earlier, play]}, datetime(2026, 11, 16, tzinfo=UTC), datetime(2026, 11, 23, tzinfo=UTC))["u"]
-    assert record.improved is False
+    assert (record.baseline.exscore, record.improvement.exscore_delta) == (50, 100)
+    assert record.improved is True
 
 
 @pytest.mark.asyncio

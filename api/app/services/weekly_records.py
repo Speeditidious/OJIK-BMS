@@ -10,13 +10,8 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.score import UserScore
-from app.utils.bmz_events import (
-    baseline_score,
-    event_score,
-    has_bmz_play_state,
-    state_before,
-)
-from app.utils.client_types import eligible_score, score_event_sort_key
+from app.utils.bmz_events import state_before
+from app.utils.client_types import eligible_score
 
 
 def _effective_ts(row) -> datetime | None:
@@ -97,14 +92,20 @@ def _best_row(rows):
     return max(rows, key=_score_key)
 
 
-def _snapshot(row) -> RecordSnapshot:
+def _field_best(rows) -> RecordSnapshot:
+    def best(field, aggregate=max):
+        return aggregate(
+            (value for row in rows if (value := getattr(row, field, None)) is not None),
+            default=None,
+        )
+
     return RecordSnapshot(
-        clear_type=row.clear_type,
-        exscore=row.exscore,
-        min_bp=getattr(row, "min_bp", None),
-        rate=getattr(row, "rate", None),
-        rank=getattr(row, "rank", None),
-        effective_ts=_effective_ts(row),
+        clear_type=best("clear_type"),
+        exscore=best("exscore"),
+        min_bp=best("min_bp", min),
+        rate=best("rate"),
+        rank=max((row.rank for row in rows if row.rank), key=_rank_value, default=None),
+        effective_ts=max((_effective_ts(row) for row in rows if _effective_ts(row)), default=None),
     )
 
 
@@ -155,54 +156,6 @@ def _build_improvement(
     )
 
 
-def _play_improvement(row, pre_window: RecordSnapshot | None) -> tuple[RecordSnapshot | None, RecordSnapshot, RecordImprovement]:
-    """Compare one play with the state that preceded it.
-
-    A BMZ row may embed that state, which may not exist in any stored
-    rows. Other rows, and a BMZ rule's first record, compare with the latest
-    pre-window row.
-    """
-    baseline = pre_window
-    if has_bmz_play_state(row.client_type, row.options):
-        prior = baseline_score(row)
-        baseline = _snapshot(prior) if prior is not None else pre_window
-    current = _snapshot(event_score(row))
-    return baseline, current, _build_improvement(baseline, current)
-
-
-def _merge_gains(primary: RecordImprovement, other: RecordImprovement) -> RecordImprovement:
-    """Combine gains of different metrics earned by separate plays."""
-    return RecordImprovement(
-        is_first_record=False,
-        clear_type_changed=primary.clear_type_changed or other.clear_type_changed,
-        exscore_delta=primary.exscore_delta or other.exscore_delta,
-        min_bp_delta=primary.min_bp_delta or other.min_bp_delta,
-        rate_delta=primary.rate_delta or other.rate_delta,
-        rank_changed=primary.rank_changed or other.rank_changed,
-    )
-
-
-def _window_improvement(in_window: list, latest_pre, start: datetime) -> tuple[RecordSnapshot | None, RecordSnapshot, RecordImprovement]:
-    """Return the week's baseline, best play and the gains actually earned by plays."""
-    pre_snapshot = _snapshot(state_before(latest_pre, start)) if latest_pre is not None else None
-    best_play = _snapshot(_best_row([event_score(row) for row in in_window]))
-    if not any(has_bmz_play_state(row.client_type, row.options) for row in in_window):
-        return pre_snapshot, best_play, _build_improvement(pre_snapshot, best_play)
-
-    ordered = sorted(in_window, key=lambda r: score_event_sort_key(r.recorded_at, r.synced_at, r.options))
-    plays = [_play_improvement(row, pre_snapshot) for row in ordered]
-    if plays[0][0] is None:
-        return None, best_play, _build_improvement(None, best_play)
-    gaining = [play for play in plays if play[0] is not None and play[2].has_changes]
-    if not gaining:
-        baseline = plays[-1][0]
-        return baseline, best_play, _build_improvement(best_play, best_play)
-    baseline, current, improvement = gaining[-1]
-    for _, _, earlier in gaining[:-1]:
-        improvement = _merge_gains(improvement, earlier)
-    return baseline, current, improvement
-
-
 def evaluate_user_records(
     rows_by_user: dict[str, list],
     start: datetime,
@@ -223,17 +176,19 @@ def evaluate_user_records(
         weekly_best_row = _best_row(in_window)
         if best_row is None or weekly_best_row is None:
             continue
-        latest_pre_row = max(pre_window, key=_effective_ts) if pre_window else None
-        baseline, weekly_best, improvement = _window_improvement(in_window, latest_pre_row, start)
+        best = _field_best(rows)
+        baseline = _field_best([state_before(row, start) for row in pre_window]) if pre_window else None
+        weekly_best = _field_best([state_before(row, end) for row in [*pre_window, *in_window]])
+        improvement = _build_improvement(baseline, weekly_best)
 
         out[user_id] = UserRecord(
             best_score_id=str(best_row.id) if getattr(best_row, "id", None) is not None else None,
-            best_clear_type=best_row.clear_type,
-            best_exscore=best_row.exscore,
-            best_min_bp=getattr(best_row, "min_bp", None),
-            best_rate=getattr(best_row, "rate", None),
-            best_rank=getattr(best_row, "rank", None),
-            best_play_count=getattr(best_row, "play_count", None),
+            best_clear_type=best.clear_type,
+            best_exscore=best.exscore,
+            best_min_bp=best.min_bp,
+            best_rate=best.rate,
+            best_rank=best.rank,
+            best_play_count=max((row.play_count for row in rows if row.play_count is not None), default=None),
             best_options=getattr(best_row, "options", None),
             best_client_type=getattr(best_row, "client_type", None),
             weekly_score_id=(
@@ -302,26 +257,15 @@ async def fetch_fumen_candidate_user_ids(
     ranked_scores = (
         select(
             UserScore.user_id.label("user_id"),
-            UserScore.clear_type.label("best_clear_type"),
-            UserScore.exscore.label("best_exscore"),
-            UserScore.min_bp.label("best_min_bp"),
-            UserScore.rate.label("best_rate"),
-            UserScore.play_count.label("best_play_count"),
-            func.row_number()
-            .over(
-                partition_by=UserScore.user_id,
-                order_by=(
-                    UserScore.clear_type.desc().nullslast(),
-                    UserScore.exscore.desc().nullslast(),
-                    UserScore.min_bp.asc().nullslast(),
-                    UserScore.rate.desc().nullslast(),
-                    effective_ts.desc().nullslast(),
-                ),
-            )
-            .label("rn"),
+            func.max(UserScore.clear_type).label("best_clear_type"),
+            func.max(UserScore.exscore).label("best_exscore"),
+            func.min(UserScore.min_bp).label("best_min_bp"),
+            func.max(UserScore.rate).label("best_rate"),
+            func.max(UserScore.play_count).label("best_play_count"),
         )
         .join(eligible_users, eligible_users.c.user_id == UserScore.user_id)
         .where(UserScore.fumen_hash_others.is_(None), eligible_score(UserScore), or_(*identity))
+        .group_by(UserScore.user_id)
         .cte("ranked_scores")
     )
     sort_columns = {
@@ -340,7 +284,6 @@ async def fetch_fumen_candidate_user_ids(
 
     query = (
         select(ranked_scores.c.user_id)
-        .where(ranked_scores.c.rn == 1)
         .order_by(
             primary_order,
             ranked_scores.c.best_exscore.desc().nullslast(),
