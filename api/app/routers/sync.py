@@ -1,5 +1,6 @@
 """Local agent synchronization endpoints."""
 import logging
+import uuid
 from datetime import UTC, datetime
 from datetime import date as date_cls
 from typing import Any
@@ -635,22 +636,6 @@ def _refresh_bmz_play(
     return changes
 
 
-def _goal_event_fields(item: ScoreSyncItem, rate: float | None, rank: str | None) -> dict[str, Any]:
-    """Use actual BMZ native-segment performance instead of the accepted cumulative best."""
-    if not is_bmz(item.client_type):
-        return {"clear_type": item.clear_type, "min_bp": item.min_bp, "rate": rate, "rank": rank}
-    native = (item.options or {}).get("bmz_native_best")
-    if not isinstance(native, dict):
-        # Without play evidence, inherited cumulative values cannot be credited to a play.
-        return dict.fromkeys(("clear_type", "min_bp", "rate", "rank"))
-    notes = native.get("notes")
-    native_exscore, native_rate, native_rank = _compute_score_fields(item.client_type, native.get("judgments"), notes)
-    if native_exscore is None and native.get("exscore") is not None and notes:
-        native_rate = rate_from_exscore(native["exscore"], notes)
-        native_rank = rank_from_exscore(native["exscore"], notes)
-    return {"clear_type": native.get("clear_type"), "min_bp": native.get("min_bp"), "rate": native_rate, "rank": native_rank}
-
-
 def _is_improvement(
     item: ScoreSyncItem,
     exscore: int | None,
@@ -793,23 +778,19 @@ async def sync_data(
     # full-table fetch per sync batch (not per item) is cheap.
     courses_for_matching: list[Course] | None = None
 
-    async def collect_goal_candidate(item: ScoreSyncItem, rate: float | None, rank: str | None) -> None:
+    async def collect_goal_candidate(
+        item: ScoreSyncItem, rate: float | None, rank: str | None, score_id: uuid.UUID,
+    ) -> None:
         nonlocal courses_for_matching
         is_course = bool(item.fumen_hash_others)
-        event_fields = _goal_event_fields(item, rate, rank)
-        resolved_course_id = None
+        course_ids = [None]
         if is_course:
             if courses_for_matching is None:
-                courses_result = await db.execute(
-                    select(Course).where(Course.is_active.is_(True))
-                )
+                courses_result = await db.execute(select(Course).where(Course.is_active.is_(True)))
                 courses_for_matching = list(courses_result.scalars().all())
-            matched_course = match_course_from_hash(
-                courses_for_matching, item.fumen_hash_others, item.client_type
-            )
-            if matched_course is not None:
-                resolved_course_id = matched_course.id
-        if not is_course or resolved_course_id is not None:
+            course = match_course_from_hash(courses_for_matching, item.fumen_hash_others, item.client_type)
+            course_ids = [course.id] if course is not None else []
+        for course_id in course_ids:
             achievement_candidates.append(
                 GoalAchievementCandidate(
                     user_id=current_user.id,
@@ -817,12 +798,13 @@ async def sync_data(
                     goal_type="course" if is_course else "chart",
                     fumen_sha256=None if is_course else item.fumen_sha256,
                     fumen_md5=None if is_course else item.fumen_md5,
-                    course_id=resolved_course_id,
-                    clear_type=event_fields["clear_type"],
-                    min_bp=event_fields["min_bp"],
-                    rank=event_fields["rank"],
-                    rate=event_fields["rate"],
+                    course_id=course_id,
+                    clear_type=item.clear_type,
+                    min_bp=item.min_bp,
+                    rank=rank,
+                    rate=rate,
                     recorded_at=item.recorded_at or now,
+                    score_id=score_id,
                 )
             )
 
@@ -928,9 +910,6 @@ async def sync_data(
                     if not changes:
                         skipped_scores += 1
                         continue
-                    new_evidence = "recorded_at" in changes or (
-                        (existing_play.options or {}).get("bmz_native_best") != (item.options or {}).get("bmz_native_best")
-                    )
                     # A newer revision alone must not invalidate derived events.
                     affects_events = _affects_bmz_events(existing_play, changes)
                     async with db.begin_nested():
@@ -945,8 +924,6 @@ async def sync_data(
                     bmz_event_metadata_changed = bmz_event_metadata_changed or affects_events
                     if resolved_fumen_id is not None:
                         touched_fumen_ids.add(resolved_fumen_id)
-                    if has_active_goals and new_evidence:
-                        await collect_goal_candidate(item, rate, rank)
                     continue
 
                 # ── Improvement check ───────────────────────────────────────
@@ -1237,8 +1214,8 @@ async def sync_data(
                 # was inserted or improved the stored best (metadata-only
                 # updates and skips `continue` before this line) — so it's the
                 # single correct place to collect achievement candidates.
-                if has_active_goals:
-                    await collect_goal_candidate(item, rate, rank)
+                if has_active_goals and is_eligible_score(item.client_type, item.options):
+                    await collect_goal_candidate(item, rate, rank, new_id)
 
                 synced_scores += 1
             except Exception as e:

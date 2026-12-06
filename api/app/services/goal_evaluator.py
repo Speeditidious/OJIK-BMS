@@ -101,21 +101,24 @@ async def compute_chart_baseline(
     if condition is None:
         return GoalBaseline(None, None, None, None)
 
-    result = await db.execute(
-        select(
-            UserScore.clear_type,
-            UserScore.min_bp,
-            UserScore.rank,
-            UserScore.rate,
-        ).where(
-            UserScore.user_id == user_id,
-            UserScore.client_type == client_type,
-            UserScore.fumen_hash_others.is_(None),
-            eligible_score(UserScore),
-            condition,
-        )
+    return await _compute_baseline(
+        db, user_id, client_type, and_(UserScore.fumen_hash_others.is_(None), condition),
     )
-    return _aggregate_baseline(result.all())
+
+
+async def _baseline_rows(db, user_id, client_type, condition):
+    result = await db.execute(
+        select(UserScore.id, UserScore.clear_type, UserScore.min_bp, UserScore.rank, UserScore.rate)
+        .where(
+            UserScore.user_id == user_id, UserScore.client_type == client_type,
+            eligible_score(UserScore), condition,
+        ),
+    )
+    return result.all()
+
+
+async def _compute_baseline(db, user_id, client_type, condition):
+    return _aggregate_baseline(await _baseline_rows(db, user_id, client_type, condition))
 
 
 def _course_hash_condition(course: Course, client_type: str):
@@ -169,20 +172,7 @@ async def compute_course_baseline(
     if condition is None:
         return GoalBaseline(None, None, None, None)
 
-    result = await db.execute(
-        select(
-            UserScore.clear_type,
-            UserScore.min_bp,
-            UserScore.rank,
-            UserScore.rate,
-        ).where(
-            UserScore.user_id == user_id,
-            UserScore.client_type == client_type,
-            eligible_score(UserScore),
-            condition,
-        )
-    )
-    return _aggregate_baseline(result.all())
+    return await _compute_baseline(db, user_id, client_type, condition)
 
 
 # ── Target validation (pure, no DB access) ──────────────────────────────────
@@ -281,7 +271,8 @@ class GoalAchievementCandidate:
     min_bp: int | None
     rank: str | None
     rate: float | None
-    recorded_at: datetime | None  # the record's own recorded_at — becomes achieved_recorded_at
+    recorded_at: datetime | None
+    score_id: uuid.UUID | None = None
 
 
 def _candidate_identity_condition(candidate: GoalAchievementCandidate):
@@ -332,10 +323,8 @@ def _candidate_matches_goal_identity(candidate: GoalAchievementCandidate, goal: 
     return False
 
 
-def _candidate_satisfies_targets(candidate: GoalAchievementCandidate, goal: UserGoal) -> bool:
-    """Whether the candidate's own values (not baseline) satisfy all of the
-    goal's non-null target_* fields — same directional comparisons as
-    `validate_goal_target`, but against the actual achieved value."""
+def _baseline_satisfies_targets(candidate: GoalBaseline, goal: UserGoal) -> bool:
+    """Check the cumulative values against every selected target."""
     if goal.target_clear_type is not None:
         if candidate.clear_type is None or candidate.clear_type < goal.target_clear_type:
             return False
@@ -360,12 +349,9 @@ async def evaluate_and_mark_achieved(
     """Batch-match a list of newly-synced score candidates against active
     goals and atomically transition any that are fully satisfied.
 
-    Runs a single indexed SELECT across all candidates (not one query per
-    candidate — plan §3.3's O(U + G_match) requirement), then one
-    conditional `UPDATE ... WHERE status='active' ... RETURNING` per goal
-    that is actually satisfied. The `WHERE status='active'` guard makes this
-    safe to call twice with the same candidates (e.g. a sync retry) — the
-    second call is a no-op for goals already transitioned.
+    Read each matching target's score history once. Replay saved candidates in
+    sync order to retain the time of the row that completed the target.
+    The conditional UPDATE makes retries idempotent.
     """
     if not candidates:
         return []
@@ -388,16 +374,45 @@ async def evaluate_and_mark_achieved(
     goals = result.scalars().all()
 
     achieved_goal_ids: list[uuid.UUID] = []
+    baseline_cache = {}
     for goal in goals:
-        satisfying_candidate = next(
-            (
-                c
-                for c in candidates
-                if _candidate_matches_goal_identity(c, goal) and _candidate_satisfies_targets(c, goal)
-            ),
-            None,
-        )
-        if satisfying_candidate is None:
+        matching = [candidate for candidate in candidates if _candidate_matches_goal_identity(candidate, goal)]
+        if not matching:
+            continue
+        baseline = GoalBaseline(None, None, None, None)
+        stored_events = {}
+        if any(candidate.score_id is not None for candidate in matching):
+            first = matching[0]
+            if goal.goal_type == "course":
+                course = await db.get(Course, goal.course_id)
+                condition = _course_hash_condition(course, goal.client_type) if course is not None else None
+                target = goal.course_id
+            else:
+                target = (
+                    goal.fumen_sha256 or next((event.fumen_sha256 for event in matching if event.fumen_sha256), None),
+                    goal.fumen_md5 or next((event.fumen_md5 for event in matching if event.fumen_md5), None),
+                )
+                condition = and_(UserScore.fumen_hash_others.is_(None), _chart_hash_condition(*target))
+            if condition is None:
+                continue
+            last_event_by_id = {
+                candidate.score_id: index for index, candidate in enumerate(matching)
+                if candidate.score_id is not None
+            }
+            cache_key = (first.user_id, first.client_type, goal.goal_type, target)
+            if cache_key not in baseline_cache:
+                baseline_cache[cache_key] = await _baseline_rows(db, goal.user_id, goal.client_type, condition)
+            stored_rows = baseline_cache[cache_key]
+            baseline = _aggregate_baseline([row for row in stored_rows if row.id not in last_event_by_id])
+            stored_events = {
+                last_event_by_id[row.id]: row for row in stored_rows if row.id in last_event_by_id
+            }
+        for index, candidate in enumerate(matching):
+            baseline = _aggregate_baseline((baseline, stored_events.get(index, candidate)))
+            if _baseline_satisfies_targets(baseline, goal):
+                satisfying_candidate = candidate
+                break
+        else:
             continue
 
         transition = await db.execute(

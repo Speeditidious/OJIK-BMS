@@ -346,8 +346,8 @@ async def test_refresh_never_weakens_stored_performance(db_session):
 
 
 @pytest.mark.asyncio
-async def test_extended_play_segment_evaluates_goals_but_a_trailing_refresh_does_not(db_session):
-    """Only new local performance can achieve a goal on a refreshed row."""
+async def test_goal_waits_for_a_new_bmz_score_row(db_session):
+    """Existing-row refreshes are not new saved attempts for goal evaluation."""
     user = SimpleNamespace(id=uuid.uuid4())
     await _sync_bmz(SyncRequest(scores=[_play_item()]), user, db_session)
     goal = await _add_goal(db_session, user_id=user.id, client_type="bmz_beatoraja", fumen_sha256=SHA, target_clear_type=5)
@@ -357,6 +357,10 @@ async def test_extended_play_segment_evaluates_goals_but_a_trailing_refresh_does
     extended = _play_item(native=cleared)
     extended = extended.model_copy(update={"play_count": 3, "options": {**extended.options, "bmz_revision": [3, 3]}, "recorded_at": datetime(2026, 11, 21, 5, tzinfo=UTC)})
     result = await _sync_bmz(SyncRequest(scores=[extended]), user, db_session)
+    assert result.errors == []
+    assert await _goal_status(db_session, goal) == "active"
+    new_play = extended.model_copy(update={"scorehash": "next-play"})
+    result = await _sync_bmz(SyncRequest(scores=[new_play]), user, db_session)
     assert result.errors == []
     assert await _goal_status(db_session, goal) == "achieved"
 

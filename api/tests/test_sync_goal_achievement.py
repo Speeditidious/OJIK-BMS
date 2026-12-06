@@ -32,7 +32,6 @@ from app.models.score import UserScore
 from app.routers import sync as sync_module
 from app.routers.sync import ScoreSyncItem, SyncRequest, sync_data
 
-
 # ── DB fixture ───────────────────────────────────────────────────────────────
 
 @pytest_asyncio.fixture
@@ -144,8 +143,8 @@ async def db_session():
         ):
             await conn.execute(sa.text(ddl))
 
-    Session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False, autoflush=False)
-    async with Session() as session:
+    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False, autoflush=False)
+    async with session_factory() as session:
         yield session
         await session.rollback()
     await engine.dispose()
@@ -583,6 +582,32 @@ async def test_course_goal_resolves_to_active_course_not_retired_duplicate(db_se
 
     assert result.synced_scores == 1
     assert await _goal_status(db_session, goal_id) == "achieved"
+
+
+@pytest.mark.asyncio
+async def test_chart_goal_combines_saved_best_fields_within_its_client(db_session: AsyncSession):
+    user = _user()
+    md5 = "a" * 32
+    goal_id = await _add_goal(
+        db_session, user_id=user.id, client_type="lr2", fumen_md5=md5,
+        target_clear_type=5, target_min_bp=10,
+    )
+    lr2 = ScoreSyncItem(client_type="lr2", fumen_md5=md5, clear_type=5, min_bp=15)
+    await _sync(SyncRequest(scores=[lr2]), user, db_session)
+    other = lr2.model_copy(update={"client_type": "beatoraja", "min_bp": 8})
+    await _sync(SyncRequest(scores=[other]), user, db_session)
+    assert await _goal_status(db_session, goal_id) == "active"
+
+    easier = lr2.model_copy(update={"clear_type": 3, "min_bp": 8})
+    result = await _sync(SyncRequest(scores=[easier]), user, db_session)
+    assert result.synced_scores == 1
+    goal = await db_session.get(UserGoal, goal_id)
+    assert goal.status == "achieved"
+    achieved_recorded_at = goal.achieved_recorded_at
+    assert achieved_recorded_at is not None
+    await _sync(SyncRequest(scores=[easier]), user, db_session)
+    await db_session.refresh(goal)
+    assert goal.achieved_recorded_at == achieved_recorded_at
 
 
 @pytest.mark.asyncio

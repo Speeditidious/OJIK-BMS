@@ -221,8 +221,8 @@ async def _sync_bmz(payload, user, db_session, queue_calls=None):
 @pytest.mark.asyncio
 async def test_ingestion_keeps_import_to_native_transition_as_comparison_baseline(db_session, separate_requests, same_timestamp):
     """Same-day native ties cannot inherit an import gain after a merge."""
-    from app.routers.sync import ScoreSyncItem, SyncRequest
     from app.routers.analysis import get_score_updates
+    from app.routers.sync import ScoreSyncItem, SyncRequest
     await _analysis_tables(db_session)
     user = SimpleNamespace(id=uuid.uuid4(), first_synced_at={})
     items = [ScoreSyncItem(
@@ -249,13 +249,13 @@ async def test_ingestion_keeps_import_to_native_transition_as_comparison_baselin
 
 
 @pytest.mark.parametrize("native_evidence,expected", [
-    ({"clear_type": 1, "exscore": 110, "notes": 100, "min_bp": 10}, "active"),
+    ({"clear_type": 1, "exscore": 110, "notes": 100, "min_bp": 10}, "achieved"),
     ({"clear_type": 5, "exscore": 110, "notes": 100, "min_bp": 10}, "achieved"),
-    (None, "active"),
+    (None, "achieved"),
 ])
 @pytest.mark.asyncio
-async def test_native_goal_uses_actual_segment_values_not_imported_lamp(db_session, native_evidence, expected):
-    """Improving native EX alone cannot claim an inherited imported Hard clear."""
+async def test_goal_uses_eligible_cumulative_row_regardless_of_segment_metadata(db_session, native_evidence, expected):
+    """Eligible rows use their cumulative values regardless of segment metadata."""
     from app.routers.sync import ScoreSyncItem, SyncRequest
     from tests.test_sync_goal_achievement import _add_goal, _goal_status
     user = SimpleNamespace(id=uuid.uuid4())
@@ -265,7 +265,9 @@ async def test_native_goal_uses_actual_segment_values_not_imported_lamp(db_sessi
     if native_evidence is not None:
         options["bmz_native_best"] = native_evidence
     native = imported.model_copy(update={"scorehash": "play", "exscore": 110, "play_count": 2, "options": options, "recorded_at": datetime(2026, 11, 21, tzinfo=UTC)})
-    result = await _sync_bmz(SyncRequest(scores=[imported, native]), user, db_session)
+    await _sync_bmz(SyncRequest(scores=[imported]), user, db_session)
+    assert await _goal_status(db_session, goal) == "active"
+    result = await _sync_bmz(SyncRequest(scores=[native]), user, db_session)
     assert result.errors == []
     assert await _goal_status(db_session, goal) == expected
 
