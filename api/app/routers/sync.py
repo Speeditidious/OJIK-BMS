@@ -22,7 +22,6 @@ from app.services.goal_evaluator import (
     GoalAchievementCandidate,
     evaluate_and_mark_achieved,
 )
-from app.services.score_row_detail import match_course_from_hash
 from app.utils.client_types import (
     SCORE_CLIENT_TYPES,
     STATS_CLIENT_TYPES,
@@ -32,6 +31,7 @@ from app.utils.client_types import (
     judgment_family,
     score_event_sort_key,
 )
+from app.utils.course_hashes import course_matches_hash
 from app.utils.score_rank import rank_from_exscore, rate_from_exscore
 
 router = APIRouter(prefix="/sync", tags=["sync"])
@@ -783,13 +783,26 @@ async def sync_data(
     ) -> None:
         nonlocal courses_for_matching
         is_course = bool(item.fumen_hash_others)
-        course_ids = [None]
         if is_course:
             if courses_for_matching is None:
-                courses_result = await db.execute(select(Course).where(Course.is_active.is_(True)))
+                courses_result = await db.execute(
+                    select(Course).where(
+                        Course.id.in_(
+                            select(UserGoal.course_id).where(
+                                UserGoal.user_id == current_user.id,
+                                UserGoal.status == "active",
+                                UserGoal.deleted_at.is_(None),
+                            ),
+                        ),
+                    ),
+                )
                 courses_for_matching = list(courses_result.scalars().all())
-            course = match_course_from_hash(courses_for_matching, item.fumen_hash_others, item.client_type)
-            course_ids = [course.id] if course is not None else []
+            course_ids = [
+                course.id for course in courses_for_matching
+                if course_matches_hash(course, item.fumen_hash_others, item.client_type)
+            ]
+        else:
+            course_ids = [None]
         for course_id in course_ids:
             achievement_candidates.append(
                 GoalAchievementCandidate(

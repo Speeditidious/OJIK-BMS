@@ -538,20 +538,10 @@ async def test_course_goal_achieved_lr2_suffix_match(db_session: AsyncSession):
 
 
 @pytest.mark.asyncio
-async def test_course_goal_resolves_to_active_course_not_retired_duplicate(db_session: AsyncSession):
-    """When a retired (is_active=False) Course row and the current active
-    Course row share the same md5_list (e.g. after a table re-import
-    deactivated the old row and created a new one for the same course),
-    the course-fetch used for goal-achievement matching must only consider
-    active rows. Otherwise `match_course_from_hash` can resolve to the
-    stale row's id, which never equals the goal's `course_id`, and a
-    legitimately-achieving sync silently fails to mark the goal achieved.
-    """
+async def test_course_attempt_achieves_every_matching_goal(db_session: AsyncSession):
     user = _user()
     md5_a, md5_b = "m" * 32, "n" * 32
 
-    # Retired row inserted first so an unfiltered fetch would encounter it
-    # before the active row (match_course_from_hash returns the first hit).
     retired_course = await _add_course(
         db_session, md5_list=[md5_a, md5_b], sha256_list=None, is_active=False,
     )
@@ -560,10 +550,16 @@ async def test_course_goal_resolves_to_active_course_not_retired_duplicate(db_se
     )
     assert retired_course.id != active_course.id
 
-    goal_id = await _add_goal(
-        db_session, user_id=user.id, goal_type="course", client_type="lr2",
-        course_id=active_course.id, target_clear_type=5,
-    )
+    other_table_course = await _add_course(db_session, md5_list=[md5_a, md5_b])
+    active_course.source_table_id = uuid.uuid4()
+    other_table_course.source_table_id = uuid.uuid4()
+    goal_ids = [
+        await _add_goal(
+            db_session, user_id=user.id, goal_type="course", client_type="lr2",
+            course_id=course.id, target_clear_type=5,
+        )
+        for course in (retired_course, active_course, other_table_course)
+    ]
 
     course_hash = "headerhash" + md5_a + md5_b
     payload = SyncRequest(
@@ -572,7 +568,6 @@ async def test_course_goal_resolves_to_active_course_not_retired_duplicate(db_se
                 fumen_hash_others=course_hash,
                 client_type="lr2",
                 clear_type=6,
-                recorded_at=datetime(2026, 6, 5, tzinfo=UTC),
             )
         ],
         player_stats=[],
@@ -581,7 +576,7 @@ async def test_course_goal_resolves_to_active_course_not_retired_duplicate(db_se
     result = await _sync(payload, user, db_session)
 
     assert result.synced_scores == 1
-    assert await _goal_status(db_session, goal_id) == "achieved"
+    assert [await _goal_status(db_session, goal_id) for goal_id in goal_ids] == ["achieved"] * 3
 
 
 @pytest.mark.asyncio

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from app.utils.client_types import is_bmz, judgment_family
+from app.utils.course_hashes import course_matches_hash
 
 _DATA_DIR = Path(__file__).parent.parent / "data"
 _SEED_MAP_PATH = _DATA_DIR / "lr2_random_seed_map.json"
@@ -338,16 +339,7 @@ def build_course_stages(
 
 def match_course_from_hash(courses: list[Any], course_hash: str, client_type: str) -> Any | None:
     """Return the active course matching one client-specific aggregate hash."""
-    for course in courses:
-        if client_type == "lr2":
-            joined = "".join(value for value in (course.md5_list or []) if value)
-            if joined and course_hash.endswith(joined):
-                return course
-        elif judgment_family(client_type) == "beatoraja":
-            sha256_list = list(course.sha256_list or [])
-            if sha256_list and all(sha256_list) and course_hash == "".join(sha256_list):
-                return course
-    return None
+    return next((course for course in courses if course_matches_hash(course, course_hash, client_type)), None)
 
 
 def _java_random_shuffle(seed: int, n: int) -> list[int]:
