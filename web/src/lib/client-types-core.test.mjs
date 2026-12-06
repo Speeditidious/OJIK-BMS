@@ -3,7 +3,6 @@ import test from "node:test";
 
 import {
   BMZ_RULE_TYPES,
-  bmzArrangementLabel,
   bmzDriverState,
   clientDisplayLabel,
   clientFamily,
@@ -146,16 +145,6 @@ test("first sync dates include bmz and trim timestamps", () => {
   });
 });
 
-test("BMZ arrangement labels follow server option labels", () => {
-  assert.equal(bmzArrangementLabel({ arrange: "Normal" }), "NORMAL");
-  assert.equal(bmzArrangementLabel({ arrange: "RRandom" }), "R-RANDOM");
-  assert.equal(bmzArrangementLabel({ arrange: "FRandom" }), "FRANDOM");
-  assert.equal(bmzArrangementLabel({ arrange: "MFRandom" }), "MFRANDOM");
-  assert.equal(bmzArrangementLabel({ arrange: "Unknown" }), "UNKNOWN");
-  assert.equal(bmzArrangementLabel({}), null);
-  assert.equal(bmzArrangementLabel(null), null);
-});
-
 test("calculator initial client: incoming bmz rule wins over LR2/Beatoraja recency", () => {
   assert.equal(resolveCalculatorClientType("2026-01-01", "2026-02-01", "bmz_lr2oraja"), "bmz_lr2oraja");
   assert.equal(resolveCalculatorClientType(null, null, "bmz_beatoraja"), "bmz_beatoraja");
@@ -189,15 +178,16 @@ test("calculator initial client: no bmz info means legacy lr2 fallback", () => {
 
 const DATES = { lr2: "2026-01-01", beatoraja: "2026-02-01", bmz: "2026-03-01" };
 
-test("LR2 view ignores BMZ and Beatoraja first-sync dates", () => {
+test("LR2 view keeps the pre-BMZ calendar dates (LR2 + Beatoraja) and drops BMZ", () => {
   const v = visibleFirstSyncDates("lr2", DATES);
-  assert.deepEqual(v, { lr2: "2026-01-01" });
+  assert.deepEqual(v, { lr2: "2026-01-01", beatoraja: "2026-02-01" });
   assert.equal(isFirstSyncDate(v, "2026-03-01"), false);
-  assert.equal(isFirstSyncDate(v, "2026-02-01"), false);
+  assert.equal(isFirstSyncDate(v, "2026-02-01"), true);
   assert.equal(isFirstSyncDate(v, "2026-01-01"), true);
 });
-test("Beatoraja view ignores BMZ first-sync date", () => {
+test("Beatoraja view keeps the pre-BMZ calendar dates and drops BMZ", () => {
   const v = visibleFirstSyncDates("beatoraja", DATES);
+  assert.deepEqual(v, { lr2: "2026-01-01", beatoraja: "2026-02-01" });
   assert.equal(isFirstSyncDate(v, "2026-03-01"), false);
   assert.equal(isFirstSyncDate(v, "2026-02-01"), true);
 });

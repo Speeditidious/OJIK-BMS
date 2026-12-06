@@ -22,7 +22,6 @@ from app.models.fumen import (
 from app.models.score import UserPlayerStats, UserScore
 from app.services.initial_sync import INITIAL_SYNC_WINDOW_HOURS
 from app.services.player_stats_reliability import lr2_stats_unreliable_sql
-from app.utils.client_types import eligible_score, score_client_filter
 
 _WINDOW_DAYS = {"weekly": 7, "monthly": 30}
 
@@ -83,7 +82,7 @@ def _resolved_score_rows() -> Any:
                 UserScore.fumen_md5 == f_md5.md5,
             ),
         )
-        .where(UserScore.fumen_hash_others.is_(None), eligible_score(UserScore))
+        .where(UserScore.fumen_hash_others.is_(None))
         .subquery("resolved_scores")
     )
 
@@ -189,7 +188,7 @@ async def _upsert_all_time_popularity(
 
 
 async def refresh_dirty_fumen_popularity(db: AsyncSession, batch_size: int = 5000) -> int:
-    """Recompute popularity for one batch of dirty fumens. Returns processed count."""
+    """Recompute dirty all-time totals as the sum of each user’s maximum counter."""
     dirty_ids = (
         await db.execute(sa.select(FumenPopularityDirty.fumen_id).limit(batch_size))
     ).scalars().all()
@@ -203,13 +202,7 @@ async def refresh_dirty_fumen_popularity(db: AsyncSession, batch_size: int = 500
             resolved.c.user_id.label("user_id"),
             sa.func.max(sa.func.coalesce(resolved.c.play_count, 0)).label("user_plays"),
         )
-        .where(
-            resolved.c.resolved_fumen_id.in_(dirty_ids),
-            sa.or_(
-                sa.not_(score_client_filter(resolved.c.client_type, "bmz")),
-                resolved.c.play_count > 0,
-            ),
-        )
+        .where(resolved.c.resolved_fumen_id.in_(dirty_ids))
         .group_by(resolved.c.resolved_fumen_id, resolved.c.user_id)
         .subquery("per_user")
     )

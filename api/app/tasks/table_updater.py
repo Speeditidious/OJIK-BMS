@@ -1,5 +1,6 @@
 """Celery tasks for fetching and updating difficulty tables."""
 import asyncio
+import hashlib
 import logging
 import uuid
 from typing import Any
@@ -191,3 +192,74 @@ async def _async_update_all_tables(
 
     logger.info(f"Queued updates for {len(table_ids)} difficulty tables")
     return {"queued": len(table_ids), "table_ids": table_ids}
+
+
+REPAIR_BATCH_SIZE = 2000
+REPAIR_MAX_BATCHES = 10
+
+
+async def _async_repair_unresolved_score_fumens(*, cursor_store: Any = None) -> dict:
+    """Walk finite score-ID windows; the Redis cursor is only a restart hint."""
+    from redis.asyncio import Redis
+    from sqlalchemy import text
+    from sqlalchemy.engine import make_url
+
+    from app.core.config import settings
+    from app.core.database import AsyncSessionLocal
+    from app.services.table_import import catch_up_unresolved_score_fumens
+
+    own_store = cursor_store is None
+    store = cursor_store if cursor_store is not None else Redis.from_url(
+        settings.REDIS_URL, decode_responses=True, socket_connect_timeout=1, socket_timeout=1,
+    )
+    target = make_url(settings.DATABASE_URL)
+    scope = f"{target.host}:{target.port or 5432}/{target.database}"
+    key = "ojik:score-fumen-repair:v1:" + hashlib.sha256(scope.encode()).hexdigest()[:16]
+    after_id = None
+    try:
+        try:
+            saved = await store.get(key)
+            after_id = uuid.UUID(saved) if saved else None
+        except Exception:
+            logger.warning("Repair cursor unavailable; restarting a bounded scan", exc_info=True)
+        initial_cursor = after_id is not None
+        scanned = resolved = 0
+        for _ in range(REPAIR_MAX_BATCHES):
+            async with AsyncSessionLocal() as db:
+                await db.execute(text("SET LOCAL lock_timeout = '2s'"))
+                await db.execute(text("SET LOCAL statement_timeout = '5s'"))
+                batch = await catch_up_unresolved_score_fumens(db, limit=REPAIR_BATCH_SIZE, after_id=after_id)
+                await db.commit()
+            scanned += batch.scanned
+            resolved += batch.resolved
+            after_id = batch.next_after
+            # Save only committed progress. Failure merely repeats idempotent work.
+            try:
+                if after_id is None:
+                    await store.delete(key)
+                else:
+                    await store.set(key, str(after_id))
+            except Exception:
+                logger.warning("Repair cursor could not be saved", exc_info=True)
+            if batch.wrapped:
+                if initial_cursor and scanned == 0:
+                    initial_cursor = False
+                    continue
+                break
+        return {"scanned_scores": scanned, "resolved_scores": resolved,
+                "next_after": str(after_id) if after_id is not None else None}
+    finally:
+        if own_store:
+            await store.aclose()
+
+
+@celery_app.task(name="app.tasks.table_updater.repair_unresolved_score_fumens")
+def repair_unresolved_score_fumens() -> dict:
+    """Bounded periodic catch-up of score-to-fumen repairs missed by writers.
+
+    Fingerprinting clients do not resend acknowledged charts, so server-side
+    repairs must not depend on a resend. Each batch is its own short transaction.
+    """
+    from app.tasks.ranking_calculator import _run_async
+
+    return _run_async(_async_repair_unresolved_score_fumens())

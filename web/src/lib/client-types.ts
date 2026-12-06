@@ -5,7 +5,6 @@
 import type { ClientFamily } from "./client-types-core.mjs";
 
 export {
-  bmzArrangementLabel,
   bmzDriverState,
   BMZ_RULE_LABEL,
   BMZ_RULE_TYPES,

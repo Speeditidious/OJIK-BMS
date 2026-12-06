@@ -14,6 +14,7 @@ REFRESH_FUMEN_POPULARITY_TASK = "app.tasks.fumen_popularity.refresh_dirty_fumen_
 REBUILD_FUMEN_POPULARITY_WINDOWS_TASK = "app.tasks.fumen_popularity.rebuild_fumen_popularity_windows"
 REBUILD_ACTIVITY_RANKING_TASK = "app.tasks.activity_ranking.rebuild_activity_ranking"
 GENERATE_WEEKLIES_TASK = "app.tasks.weekly_generator.generate_weeklies"
+REPAIR_UNRESOLVED_SCORE_FUMENS_TASK = "app.tasks.table_updater.repair_unresolved_score_fumens"
 
 celery_app = Celery(
     "ojik_tasks",
@@ -78,6 +79,10 @@ def build_beat_schedule(update_config: dict, table_configs: list[dict]) -> dict:
             # After the 04:00 table updates.
             "schedule": crontab(minute=0, hour=5),
         },
+        "reconcile-pending-rankings": {
+            "task": "app.tasks.ranking_calculator.reconcile_pending_rankings",
+            "schedule": 30,
+        },
         "refresh-fumen-popularity": {
             "task": REFRESH_FUMEN_POPULARITY_TASK,
             "schedule": 300,
@@ -85,6 +90,10 @@ def build_beat_schedule(update_config: dict, table_configs: list[dict]) -> dict:
         "rebuild-fumen-popularity-windows": {
             "task": REBUILD_FUMEN_POPULARITY_WINDOWS_TASK,
             "schedule": crontab(minute=0, hour=4),
+        },
+        "repair-unresolved-score-fumens": {
+            "task": REPAIR_UNRESOLVED_SCORE_FUMENS_TASK,
+            "schedule": 300,
         },
         "rebuild-activity-ranking": {
             "task": REBUILD_ACTIVITY_RANKING_TASK,

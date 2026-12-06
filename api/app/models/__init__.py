@@ -32,7 +32,9 @@ from app.models.notification import (
     NotificationUserState,
 )
 from app.models.ranking import (
+    RankingContentRevision,
     UserRanking,
+    UserRankingRecalcState,
     UserRatingDerivedState,
     UserRatingUpdateDaily,
     UserTableRatingCheckpoint,
@@ -88,6 +90,8 @@ __all__ = [
     "UserDayNote",
     "Schedule",
     "UserRanking",
+    "RankingContentRevision",
+    "UserRankingRecalcState",
     "UserTableRatingCheckpoint",
     "UserTableRatingUpdateDaily",
     "UserTableRatingUpdateKey",

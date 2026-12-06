@@ -31,6 +31,7 @@ impl ParseStats {
 
 #[derive(Debug, Default, Clone)]
 pub struct ScoreLogStats {
+    pub read_failed: bool,
     pub total_queried: usize,
     pub skipped_hash: usize,
     pub skipped_duplicate: usize,
@@ -245,19 +246,32 @@ pub fn parse_score_log(
 ) -> (Vec<ScoreItem>, ScoreLogStats) {
     let data_path = Path::new(data_dir);
     let scorelog_db = data_path.join("scorelog.db");
-    if !scorelog_db.exists() {
-        return (Vec::new(), ScoreLogStats::default());
+    let failed = || {
+        (
+            Vec::new(),
+            ScoreLogStats {
+                read_failed: true,
+                ..Default::default()
+            },
+        )
+    };
+    match scorelog_db.try_exists() {
+        Ok(false) => return (Vec::new(), ScoreLogStats::default()),
+        Err(_) => return failed(),
+        Ok(true) => {}
     }
 
-    let duplicate_pairs = score_db_pairs(data_path);
+    let pairs = score_db_pairs(data_path);
+    let read_failed = pairs.is_err();
+    let duplicate_pairs = pairs.unwrap_or_default();
     let Ok(conn) = open_readonly(&scorelog_db) else {
-        return (Vec::new(), ScoreLogStats::default());
+        return failed();
     };
     let Ok(available) = get_columns(&conn, "scorelog") else {
-        return (Vec::new(), ScoreLogStats::default());
+        return failed();
     };
-    if available.is_empty() || !available.contains("sha256") {
-        return (Vec::new(), ScoreLogStats::default());
+    if !available.contains("sha256") {
+        return failed();
     }
 
     let has_mode = available.contains("mode");
@@ -299,15 +313,26 @@ pub fn parse_score_log(
     );
 
     let mut history = Vec::new();
-    let mut stats = ScoreLogStats::default();
+    let mut stats = ScoreLogStats {
+        read_failed,
+        ..Default::default()
+    };
     let Ok(mut stmt) = conn.prepare(&sql) else {
-        return (history, stats);
+        return failed();
     };
     let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(params)) else {
-        return (history, stats);
+        return failed();
     };
 
-    while let Ok(Some(row)) = rows.next() {
+    loop {
+        let row = match rows.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(_) => {
+                stats.read_failed = true;
+                break;
+            }
+        };
         stats.total_queried += 1;
         let sha256 = clean_hash(get_string(row, "sha256").unwrap_or_default());
         if sha256.len() < 64 {
@@ -639,17 +664,13 @@ fn build_item(
     }
 }
 
-fn score_db_pairs(data_path: &Path) -> HashSet<(String, i64)> {
+fn score_db_pairs(data_path: &Path) -> anyhow::Result<HashSet<(String, i64)>> {
     let mut pairs = HashSet::new();
     let score_db = data_path.join("score.db");
-    let Ok(conn) = open_readonly(&score_db) else {
-        return pairs;
-    };
-    let Ok(columns) = get_columns(&conn, "score") else {
-        return pairs;
-    };
+    let conn = open_readonly(&score_db)?;
+    let columns = get_columns(&conn, "score")?;
     if !columns.contains("sha256") || !columns.contains("date") {
-        return pairs;
+        return Ok(pairs);
     }
     let mut params = Vec::new();
     let mut where_parts = Vec::new();
@@ -669,26 +690,22 @@ fn score_db_pairs(data_path: &Path) -> HashSet<(String, i64)> {
         format!("WHERE {}", where_parts.join(" AND "))
     };
     let sql = format!("SELECT sha256, date FROM score {where_clause}");
-    let Ok(mut stmt) = conn.prepare(&sql) else {
-        return pairs;
-    };
-    let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(params)) else {
-        return pairs;
-    };
-    while let Ok(Some(row)) = rows.next() {
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+    while let Some(row) = rows.next()? {
         if let (Some(sha256), Some(date)) = (get_string(row, "sha256"), get_i64(row, Some("date")))
         {
             pairs.insert((sha256.trim().to_string(), date));
         }
     }
-    pairs
+    Ok(pairs)
 }
 
 fn row_beatoraja_clear_type(row: &Row<'_>) -> i64 {
     beatoraja_clear_type(get_i64(row, Some("clear")).unwrap_or(0))
 }
 
-fn beatoraja_clear_type(value: i64) -> i64 {
+pub(super) fn beatoraja_clear_type(value: i64) -> i64 {
     match value {
         1 => 1,
         2 => 1,
@@ -710,7 +727,11 @@ fn beatoraja_exscore(judgments: &serde_json::Value) -> i64 {
         + judgments["lgr"].as_i64().unwrap_or(0)
 }
 
-fn normalize_max_clear_type(clear_type: i64, exscore: Option<i64>, notes: Option<i64>) -> i64 {
+pub(super) fn normalize_max_clear_type(
+    clear_type: i64,
+    exscore: Option<i64>,
+    notes: Option<i64>,
+) -> i64 {
     if clear_type != 9 {
         return clear_type;
     }
@@ -1452,7 +1473,9 @@ mod tests {
         ))
         .expect("create minimal score table");
 
-        let mut stmt = conn.prepare("SELECT sha256, mode, clear FROM score").unwrap();
+        let mut stmt = conn
+            .prepare("SELECT sha256, mode, clear FROM score")
+            .unwrap();
         let mut rows = stmt.query([]).unwrap();
         let row = rows.next().unwrap().unwrap();
 
@@ -1486,10 +1509,11 @@ mod tests {
         ))
         .expect("create score table with option");
 
-        let available: std::collections::HashSet<String> = ["sha256", "mode", "clear", "option", "seed", "random"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let available: std::collections::HashSet<String> =
+            ["sha256", "mode", "clear", "option", "seed", "random"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
         let cols = BeaCols::new(&available);
 
         let mut stmt = conn
@@ -1545,12 +1569,21 @@ mod tests {
 
         let item = build_item(row, &cols, None, Some("q".repeat(64)), Vec::new());
 
-        assert!(item.options.is_some(), "options should be Some when option column exists");
+        assert!(
+            item.options.is_some(),
+            "options should be Some when option column exists"
+        );
         let opts = item.options.unwrap();
         assert_eq!(opts["option"], 128);
         // seed and random columns are absent — they should be null, not invented values
-        assert!(opts["seed"].is_null(), "seed should be null when column absent");
-        assert!(opts["random"].is_null(), "random should be null when column absent");
+        assert!(
+            opts["seed"].is_null(),
+            "seed should be null when column absent"
+        );
+        assert!(
+            opts["random"].is_null(),
+            "random should be null when column absent"
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

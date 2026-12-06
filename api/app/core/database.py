@@ -41,3 +41,7 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
             raise
         finally:
             await session.close()
+
+
+# Register shared ranking-content revision bookkeeping on every ORM session.
+from app.services import ranking_content as _ranking_content  # noqa: E402,F401

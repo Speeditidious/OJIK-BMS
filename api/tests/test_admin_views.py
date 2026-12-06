@@ -206,6 +206,7 @@ async def test_client_play_data_reset_scopes_deletes_and_first_sync_key() -> Non
     assert "DELETE FROM user_player_stats" in stats_delete
     assert "user_player_stats.client_type" in stats_delete
     assert "first_synced_at - CAST(:client_type AS text)" in first_sync_update
+    assert "sync_cache_version = sync_cache_version + 1" in first_sync_update
     assert first_sync_params == {"uid": str(user_id), "client_type": "lr2"}
 
 

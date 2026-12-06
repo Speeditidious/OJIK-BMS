@@ -44,7 +44,6 @@ export function normalizeClearTypeVisibility(raw: unknown): ClearTypeVisibilityP
 export function firstSyncDatesFrom(
   map: Record<string, string | null | undefined> | null | undefined,
 ): Partial<Record<ClientFamily, string>> | undefined;
-export function bmzArrangementLabel(options: Record<string, unknown> | null | undefined): string | null;
 export function resolveCalculatorClientType(
   lr2SyncedAt: string | null | undefined,
   beatorajaSyncedAt: string | null | undefined,

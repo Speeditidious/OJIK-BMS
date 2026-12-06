@@ -78,7 +78,7 @@ export function useConfigStore() {
     return next;
   }, []);
 
-  // Pull values persisted by Rust (BMZ profile UUID / checkpoints) without echoing a stale save back.
+  // Pull values persisted by Rust (BMZ profile UUID, last-sync times) without echoing a stale save back.
   const reload = useCallback(async () => {
     try {
       const next = await getConfig();

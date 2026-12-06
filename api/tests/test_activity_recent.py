@@ -40,6 +40,7 @@ async def db_session():
             """
             CREATE TABLE users (
                 id CHAR(32) PRIMARY KEY,
+                sync_cache_version INTEGER NOT NULL DEFAULT 0,
                 username TEXT NOT NULL,
                 bio TEXT,
                 is_active BOOLEAN NOT NULL DEFAULT 1,

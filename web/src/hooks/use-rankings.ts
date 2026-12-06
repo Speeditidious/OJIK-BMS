@@ -1,5 +1,10 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { keepPreviousData, replaceEqualDeep, useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import {
+  resolveMyRankStatus,
+  retainMyRank,
+  retainRankingHistory,
+} from "@/lib/dashboard-sync-core.mjs";
 import type {
   MyRankData,
   RankingContributionResponse,
@@ -16,6 +21,7 @@ import type {
 function mapMyRankData(raw: any): MyRankData {
   return {
     ...raw,
+    status: resolveMyRankStatus(raw),
     bms_force: raw.rating_norm ?? 0,
     bms_force_rank: raw.rating_norm_rank ?? null,
     bms_force_total_users: raw.rating_norm_total_users ?? 0,
@@ -62,6 +68,10 @@ export function useMyRank(tableSlug: string | null, userId?: string | null, enab
       const raw = await api.get<any>(`/rankings/${tableSlug}/me${suffix}`);
       return mapMyRankData(raw);
     },
+    structuralSharing: (previous, next) => replaceEqualDeep(
+      previous,
+      retainMyRank(previous as MyRankData | undefined, next as MyRankData),
+    ),
     enabled: enabled && !!tableSlug,
     staleTime: 60 * 1000,
     retry: false,
@@ -86,6 +96,10 @@ export function useRankingHistory(
         `/rankings/${tableSlug}/history?${params.toString()}`,
       );
     },
+    structuralSharing: (previous, next) => replaceEqualDeep(
+      previous,
+      retainRankingHistory(previous as RankingHistoryResponse | undefined, next as RankingHistoryResponse),
+    ),
     enabled: enabled && !!tableSlug && !!from && !!to,
     staleTime: 5 * 60 * 1000,
     placeholderData: keepPreviousData,

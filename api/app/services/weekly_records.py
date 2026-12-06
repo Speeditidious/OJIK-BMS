@@ -10,8 +10,6 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.score import UserScore
-from app.utils.bmz_events import state_before
-from app.utils.client_types import eligible_score
 
 
 def _effective_ts(row) -> datetime | None:
@@ -188,8 +186,8 @@ def evaluate_user_records(
         best = _field_best(rows)
         # Merged per-field bests have no single source; the arrangement follows the best EX score.
         option_row = max(rows, key=_exscore_key)
-        baseline = _field_best([state_before(row, start) for row in pre_window]) if pre_window else None
-        weekly_best = _field_best([state_before(row, end) for row in [*pre_window, *in_window]])
+        baseline = _field_best(pre_window) if pre_window else None
+        weekly_best = _field_best([*pre_window, *in_window])
         improvement = _build_improvement(baseline, weekly_best)
 
         out[user_id] = UserRecord(
@@ -256,7 +254,6 @@ async def fetch_fumen_candidate_user_ids(
         select(UserScore.user_id)
         .where(
             UserScore.fumen_hash_others.is_(None),
-            eligible_score(UserScore),
             or_(*identity),
             effective_ts >= start,
             effective_ts < end,
@@ -275,7 +272,7 @@ async def fetch_fumen_candidate_user_ids(
             func.max(UserScore.play_count).label("best_play_count"),
         )
         .join(eligible_users, eligible_users.c.user_id == UserScore.user_id)
-        .where(UserScore.fumen_hash_others.is_(None), eligible_score(UserScore), or_(*identity))
+        .where(UserScore.fumen_hash_others.is_(None), or_(*identity))
         .group_by(UserScore.user_id)
         .cte("ranked_scores")
     )
@@ -324,7 +321,6 @@ async def fetch_fumen_score_rows(
 
     query = select(UserScore).where(
         UserScore.fumen_hash_others.is_(None),
-        eligible_score(UserScore),
         or_(*identity),
     )
     if only_user_id is not None:

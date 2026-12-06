@@ -25,12 +25,7 @@ from app.services.ranking_config import (
     TableRankingConfig,
     get_effective_dans,
 )
-from app.utils.bmz_events import end_of_day, expand_bmz_history_rows, state_before
-from app.utils.client_types import (
-    eligible_score,
-    score_client_filter,
-    score_eligibility_sql,
-)
+from app.utils.client_types import score_client_filter
 from app.utils.course_hashes import (
     course_hash_key,
     course_matches_hash,
@@ -407,7 +402,7 @@ async def compute_ranking_history_for_user(
 
     # 2. Load all user scores for this table, ordered by effective_date
     result = await db.execute(
-        text(f"""
+        text("""
             SELECT
                 us.id AS score_id,
                 us.fumen_id,
@@ -417,20 +412,19 @@ async def compute_ranking_history_for_user(
                 COALESCE(us.recorded_at, us.synced_at) AS effective_ts
             FROM user_scores us
             WHERE us.user_id = :user_id
-              AND ({score_eligibility_sql()})
               AND us.fumen_hash_others IS NULL
               AND us.fumen_id IN (
                   SELECT fte.fumen_id
                   FROM fumen_table_entries fte
                   WHERE fte.table_id = :table_id
               )
-            ORDER BY effective_ts ASC NULLS LAST, COALESCE((us.options->>'bmz_event_order')::bigint, 0), us.id
+            ORDER BY effective_ts ASC NULLS LAST, us.id
         """),
         {"user_id": str(user_id), "table_id": str(table_cfg.table_id)},
     )
     raw_rows = [
         {**row, "effective_date": row["effective_ts"].date() if row["effective_ts"] else None}
-        for row in expand_bmz_history_rows([dict(row) for row in result.mappings().all()])
+        for row in [dict(row) for row in result.mappings().all()]
     ]
 
     # 3. Group rows by effective_date
@@ -575,13 +569,11 @@ async def bulk_query_best_scores(
                     ROW_NUMBER() OVER (
                         PARTITION BY us.user_id, us.fumen_id, us.client_type
                         ORDER BY COALESCE(us.recorded_at, us.synced_at) DESC,
-                                 COALESCE((us.options->>'bmz_event_order')::bigint, 0) DESC,
                                  us.synced_at DESC
                     ) AS rn
                 FROM user_scores us
                 JOIN users u ON u.id = us.user_id
                 WHERE us.fumen_hash_others IS NULL
-                  AND ({score_eligibility_sql()})
                   {user_filter}
                   AND us.fumen_id IN (SELECT fumen_id FROM target_fumens)
             ),
@@ -641,20 +633,92 @@ async def bulk_query_best_scores(
     return user_scores
 
 
+@dataclass
+class DanClearanceInputs:
+    """Everything ``check_dan_clearance`` reads for one user, loaded once.
+
+    ``courses`` holds active courses keyed by ``(source_table_id, name)``;
+    ``rows`` the user's course rows as ``(client_type, fumen_hash_others, clear_type)``.
+    Load it inside the same snapshot as the calculation that uses it.
+    """
+
+    courses: dict[tuple[uuid.UUID, str], list[Any]]
+    rows: list[tuple[str, str, int | None]]
+
+
+async def load_dan_clearance_inputs(user_id: uuid.UUID, db: AsyncSession) -> DanClearanceInputs:
+    """Two queries replacing two per dan course of ``check_dan_clearance``."""
+    from app.models.course import Course
+
+    courses: dict[tuple[uuid.UUID, str], list[Any]] = defaultdict(list)
+    for course in (await db.execute(select(Course).where(Course.is_active.is_(True)))).scalars():
+        courses[(course.source_table_id, course.name)].append(course)
+    result = await db.execute(
+        text("""
+            SELECT client_type, fumen_hash_others, clear_type
+            FROM user_scores us
+            WHERE user_id = :user_id
+              AND fumen_hash_others IS NOT NULL
+        """),
+        {"user_id": str(user_id)},
+    )
+    return DanClearanceInputs(courses=dict(courses), rows=[tuple(row) for row in result.all()])
+
+
+def _dan_clearance_from_inputs(
+    dans: list[Any], table_cfg: TableRankingConfig, config: RankingConfig, inputs: DanClearanceInputs,
+) -> str | None:
+    """In-memory form of ``check_dan_clearance`` (as_of=None) with identical predicates."""
+    from sqlalchemy.exc import MultipleResultsFound
+
+    cleared_dans: list[str] = []
+    for dan in dans:
+        source_slug = dan.source_table or table_cfg.slug
+        source_cfg = config.get_table_by_slug(source_slug)
+        source_table_id = source_cfg.table_id if source_cfg else table_cfg.table_id
+        matches = inputs.courses.get((source_table_id, dan.course_name), [])
+        if len(matches) > 1:
+            # Same failure as scalar_one_or_none() on duplicate active courses.
+            raise MultipleResultsFound("Multiple rows were found when one or none was required")
+        course = matches[0] if matches else None
+        if course is None:
+            continue
+        best_clear = max(
+            (clear for client, stored, clear in inputs.rows
+             if clear is not None and course_matches_hash(course, stored, client)),
+            default=None,
+        )
+        if best_clear is not None and best_clear >= 2:
+            cleared_dans.append(dan.dan_title)
+    if not cleared_dans:
+        return None
+    cleared_set = set(cleared_dans)
+    candidates = [d for d in dans if d.dan_title in cleared_set]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda d: d.priority).dan_title
+
+
 async def check_dan_clearance(
     user_id: uuid.UUID,
     table_cfg: TableRankingConfig,
     config: RankingConfig,
     db: AsyncSession,
     as_of: date | None = None,
+    inputs: DanClearanceInputs | None = None,
 ) -> str | None:
     """Return the highest-priority cleared dan_title for a user, or None.
 
     When as_of is provided, only scores with effective date <= as_of are considered.
+    ``inputs`` (current checks only) reuses rows prefetched by
+    ``load_dan_clearance_inputs`` in the caller's snapshot instead of two
+    queries per dan course.
     """
     dans = get_effective_dans(table_cfg, config)
     if not dans:
         return None
+    if inputs is not None and as_of is None:
+        return _dan_clearance_from_inputs(dans, table_cfg, config, inputs)
 
     from app.models.course import Course
 
@@ -687,13 +751,11 @@ async def check_dan_clearance(
             continue
 
         query = select(UserScore.client_type, UserScore.clear_type, UserScore.options).where(
-            UserScore.user_id == user_id, eligible_score(UserScore), or_(*conditions),
+            UserScore.user_id == user_id, or_(*conditions),
         )
         if as_of is not None:
             query = query.where(cast(func.coalesce(UserScore.recorded_at, UserScore.synced_at), Date) <= as_of)
         rows = [SimpleNamespace(**row) for row in (await db.execute(query)).mappings().all()]
-        if as_of is not None:
-            rows = [state_before(row, end_of_day(as_of)) for row in rows]
         best_clear = max((row.clear_type for row in rows if row.clear_type is not None), default=None)
         if best_clear is not None and best_clear >= 2:
             cleared_dans.append(dan.dan_title)
@@ -869,7 +931,6 @@ async def batch_check_dan_clearance(
         select(UserScore.user_id, UserScore.client_type, UserScore.fumen_hash_others)
         .where(
             UserScore.user_id.in_(user_ids),
-            eligible_score(UserScore),
             UserScore.fumen_hash_others.is_not(None),
             UserScore.clear_type >= 2,
         )

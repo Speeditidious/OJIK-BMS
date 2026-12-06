@@ -43,8 +43,7 @@ export function SyncHero({
     : lastResult?.finished_at ?? config.last_synced_at;
   // Quick Sync only makes sense once a full sync has populated chart metadata,
   // so hide it until the user has at least one sync on record.
-  // A BMZ-only run has its own history (checkpoint), independent of LR2/beatoraja syncs.
-  const hasSyncHistory = filter === "bmz" ? Boolean(config.bmz_last_synced_at) : Boolean(lastSyncedAt);
+  const hasSyncHistory = Boolean(lastSyncedAt);
   // Legacy LR2+beatoraja users keep the original hero; the selector only exists once BMZ is configured.
   const showSourceControl = availableClients.includes("bmz") && availableClients.length >= 2 && Boolean(onFilterChange);
 

@@ -190,6 +190,9 @@ export type FumenSearchField =
   | "bpm" | "notes" | "length"
   | "clear" | "bp" | "rate" | "rank" | "score" | "plays" | "option" | "env";
 
+/** Server-side sort keys for the fumen list; "personal_plays" requires authentication. */
+export type FumenSortKey = FumenSearchField | "level" | "players" | "personal_plays";
+
 export type FumenSearchMode = "basic" | "regex";
 
 export interface FumenListItem {

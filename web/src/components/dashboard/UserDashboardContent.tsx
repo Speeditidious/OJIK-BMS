@@ -42,11 +42,13 @@ import {
   useActivityHeatmap,
   useCourseActivity,
   usePlaySummary,
-  useRatingUpdateStatus,
   useRecentUpdates,
   useScoreUpdates,
   type ClientTypeFilter,
 } from "@/hooks/use-analysis";
+import { useDashboardSyncMonitor } from "@/hooks/use-dashboard-sync";
+import { RatingPendingNote } from "@/components/dashboard/RatingPendingNote";
+import { isPendingResponse } from "@/lib/dashboard-sync-core.mjs";
 import { useUserProfile } from "@/hooks/use-user-profile";
 import { useMyRank, useRankingHistory, useRankingTables } from "@/hooks/use-rankings";
 import type {
@@ -75,11 +77,13 @@ function RatingHistoryGraph({
   points,
   metric,
   loading = false,
+  pending = false,
   active = true,
 }: {
   points: Array<{ date: string; exp: number; rating: number; rating_norm: number }>;
   metric: RatingHistoryMetricLocal;
   loading?: boolean;
+  pending?: boolean;
   active?: boolean;
 }) {
   const { t } = useTranslation();
@@ -102,6 +106,10 @@ function RatingHistoryGraph({
         <p className="text-caption text-muted-foreground">Loading rating history data...</p>
       </div>
     );
+  }
+
+  if (points.length === 0 && pending) {
+    return <div className="h-[300px] animate-pulse rounded-lg bg-muted" />;
   }
 
   if (points.length === 0) {
@@ -285,7 +293,11 @@ function CalendarDayDetail({
   onDayViewChange,
   ratingMetric,
   onRatingMetricChange,
+  syncPending,
+  syncDelayed,
 }: {
+  syncPending: boolean;
+  syncDelayed: boolean;
   userId: string;
   date: string;
   clientType: ClientTypeFilter;
@@ -317,6 +329,8 @@ function CalendarDayDetail({
   const recentUpdates = useRecentUpdates(1, clientType, date, undefined, userId);
   const scoreUpdates = useScoreUpdates(clientType, date, 50, userId);
   const { data } = recentUpdates;
+  // Stored per-day summaries only; the live rating detail below tracks its own generation.
+  const ratingSummaryPending = syncPending || isPendingResponse(data);
   const autoSelectedDateRef = useRef<string | null>(null);
   const [y, m, d] = date.split("-").map(Number);
   const updatedTables = useMemo(
@@ -369,8 +383,10 @@ function CalendarDayDetail({
         <h2 className="text-lg font-bold">{dateLabel}</h2>
       </div>
 
+      {ratingSummaryPending && <RatingPendingNote delayed={syncDelayed} />}
+
       {data?.day_summary && (
-        <DayStatGrid daySummary={data.day_summary} />
+        <DayStatGrid daySummary={data.day_summary} ratingUpdatesPending={ratingSummaryPending} />
       )}
 
       <ScoreUpdates
@@ -401,6 +417,7 @@ function CalendarDayDetail({
             }))}
             daySummary={data?.day_summary}
             scoreUpdatesData={scoreUpdates.data ?? null}
+            ratingUpdatesPending={ratingSummaryPending}
           />
         }
         ratingSlot={rankingTables.length > 0 ? (
@@ -411,6 +428,7 @@ function CalendarDayDetail({
             selectedTableSlug={selectedRankingTable}
             onSelectTable={onSelectRankingTable}
             aggregatedTables={updatedTables}
+            countsPending={ratingSummaryPending}
             enableMyRankFallback={true}
             metric={ratingMetric}
             onMetricChange={onRatingMetricChange}
@@ -461,12 +479,13 @@ export function UserDashboardContent({ userId }: { userId: string }) {
 
   const { user: currentUser, isInitialized: authInitialized } = useAuthStore();
   const isOwner = currentUser?.id === userId;
+  const sync = useDashboardSyncMonitor(userId, isOwner);
 
   const cvParam = (searchParams.get("cv") as "mine" | null) ?? null;
   const clearVisibilitySource: ClearVisibilitySource =
     isOwner || (cvParam === "mine" && !!currentUser) ? "viewer" : "target";
 
-  const { data: profileUser, isLoading: profileLoading, error: profileError } = useUserProfile(userId);
+  const { data: profileUser, isLoading: profileLoading } = useUserProfile(userId);
   const { data: rankingTables = [], isLoading: rankingTablesLoading } = useRankingTables();
 
   useEffect(() => {
@@ -543,12 +562,6 @@ export function UserDashboardContent({ userId }: { userId: string }) {
   const { data: calBmzData } = useActivityHeatmap(calYear, "bmz", userId, showCalendarOverview && showBmz);
   const { data: calLr2Data } = useActivityHeatmap(calYear, "lr2", userId, showCalendarOverview);
   const { data: calBeatorajaData } = useActivityHeatmap(calYear, "beatoraja", userId, showCalendarOverview);
-  const calRatingStatus = useRatingUpdateStatus(
-    `${calYear}-01-01`,
-    `${calYear}-12-31`,
-    userId,
-    showCalendarOverview && Boolean(calHeatmapData?.rating_updates_pending),
-  );
 
   const { data: monthNotes } = useMonthDayNotes(
     currentTab === "calendar" ? userId : null,
@@ -606,15 +619,24 @@ export function UserDashboardContent({ userId }: { userId: string }) {
     () => Object.fromEntries((heatmapData?.data ?? []).map((item) => [item.date, item.rating_updates ?? 0])),
     [heatmapData?.data],
   );
-  const calendarRatingUpdatesData = useMemo(() => {
-    const statusRows = calRatingStatus.data?.pending === false ? calRatingStatus.data.data : null;
-    return (statusRows ?? (calHeatmapData?.data ?? [])
+  const calendarRatingUpdatesData = useMemo(
+    () => (calHeatmapData?.data ?? [])
       .filter((item) => (item.rating_updates ?? 0) > 0)
-      .map((item) => ({ date: item.date, count: item.rating_updates ?? 0 })))
-      .filter((item) => item.count > 0);
-  }, [calHeatmapData?.data, calRatingStatus.data]);
-  const calendarRatingUpdatesPending =
-    Boolean(calHeatmapData?.rating_updates_pending) && calRatingStatus.data?.pending !== false;
+      .map((item) => ({ date: item.date, count: item.rating_updates ?? 0 })),
+    [calHeatmapData?.data],
+  );
+  const calendarRatingUpdatesPending = sync.pending || isPendingResponse(calHeatmapData);
+
+  const heatmapRatingPending = sync.pending || isPendingResponse(heatmapData);
+  const barRatingPending = sync.pending || isPendingResponse(barData);
+  const historyPending = sync.pending || isPendingResponse(ratingHistory.data);
+  // Nothing calculated yet: a rating-only view would otherwise look like a final zero.
+  const heatmapAwaitingRating = heatmapRatingPending
+    && activityView === "rating_updates"
+    && !(heatmapData?.data ?? []).some((item) => (item.rating_updates ?? 0) > 0);
+  const barAwaitingRating = barRatingPending
+    && activitySeries.every((series) => series === "rating_updates")
+    && !(barData?.data ?? []).some((item) => (item.rating_updates ?? 0) > 0);
 
   const replaceParams = useCallback((updates: Record<string, string | null>) => {
     const params = mergeDashboardParams(searchParams, updates);
@@ -677,7 +699,8 @@ export function UserDashboardContent({ userId }: { userId: string }) {
     );
   }
 
-  if (profileError || !profileUser) {
+  // A failed background refetch must not replace an already loaded dashboard.
+  if (!profileUser) {
     return (
       <div className="min-h-screen bg-background">
         <Navbar />
@@ -797,6 +820,8 @@ export function UserDashboardContent({ userId }: { userId: string }) {
                 onDayViewChange={(v) => replaceParams({ day_view: v })}
                 ratingMetric={ratingMetricParam}
                 onRatingMetricChange={(m) => replaceParams({ rating_metric: m })}
+                syncPending={sync.pending}
+                syncDelayed={sync.delayed}
               />
             ) : (
               <>
@@ -835,7 +860,8 @@ export function UserDashboardContent({ userId }: { userId: string }) {
                     </div>
                   </CardHeader>
                   <CardContent>
-                    {heatmapLoading ? (
+                    {heatmapRatingPending && <RatingPendingNote delayed={sync.delayed} className="mb-2" />}
+                    {heatmapLoading || heatmapAwaitingRating ? (
                       <div className="h-24 animate-pulse rounded bg-muted">
                         <span className="sr-only">Loading...</span>
                       </div>
@@ -881,7 +907,8 @@ export function UserDashboardContent({ userId }: { userId: string }) {
                     </div>
                   </CardHeader>
                   <CardContent>
-                    {barLoading ? (
+                    {barRatingPending && <RatingPendingNote delayed={sync.delayed} className="mb-2" />}
+                    {barLoading || barAwaitingRating ? (
                       <div className="h-[280px] animate-pulse rounded bg-muted">
                         <span className="sr-only">Loading...</span>
                       </div>
@@ -937,11 +964,15 @@ export function UserDashboardContent({ userId }: { userId: string }) {
                     </div>
                   </CardHeader>
                   <CardContent>
+                    {selectedRankingTable && historyPending && (
+                      <RatingPendingNote delayed={sync.delayed} className="mb-2" />
+                    )}
                     {selectedRankingTable ? (
                       <RatingHistoryGraph
                         points={ratingHistory.data?.points ?? []}
                         metric={ratingHistoryMetric}
                         loading={isActivityRatingHistoryDataLoading}
+                        pending={historyPending}
                         active={showActivityOverview}
                       />
                     ) : (
@@ -983,6 +1014,8 @@ export function UserDashboardContent({ userId }: { userId: string }) {
                 onDayViewChange={(v) => replaceParams({ day_view: v })}
                 ratingMetric={ratingMetricParam}
                 onRatingMetricChange={(m) => replaceParams({ rating_metric: m })}
+                syncPending={sync.pending}
+                syncDelayed={sync.delayed}
               />
             ) : (
               <Card>
@@ -1008,6 +1041,7 @@ export function UserDashboardContent({ userId }: { userId: string }) {
                     courseData={calCourseData ?? []}
                     ratingUpdatesData={calendarRatingUpdatesData}
                     ratingUpdatesPending={calendarRatingUpdatesPending}
+                    ratingUpdatesDelayed={sync.delayed}
                     noteDates={noteDatesSet}
                     renderNoteIndicator={(dateStr) => (
                       <DayNotePopover

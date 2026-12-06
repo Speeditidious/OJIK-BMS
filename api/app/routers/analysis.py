@@ -2,6 +2,7 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 from datetime import date as date_cls
+from types import SimpleNamespace
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -15,6 +16,7 @@ from app.models.course import Course
 from app.models.difficulty_table import DifficultyTable, UserFavoriteDifficultyTable
 from app.models.fumen import Fumen, FumenTableEntry
 from app.models.goal import UserGoal
+from app.models.ranking import UserRankingRecalcState, UserRatingUpdateDaily
 from app.models.score import UserPlayerStats, UserScore
 from app.models.user import User
 from app.services.clear_type_display import display_clear_type
@@ -34,8 +36,6 @@ from app.services.ranking_config import get_ranking_config
 from app.services.ranking_dashboard import (
     compute_rating_breakdown,
     compute_rating_updates,
-    compute_rating_updates_aggregated,
-    get_user_ranking_version,
     rating_update_excluded_dates,
     resolve_best_state_row,
     resolve_best_state_timestamps,
@@ -45,9 +45,6 @@ from app.services.rating_derived_data import (
     fetch_user_rating_update_daily,
     fetch_user_rating_update_tables_for_date,
     fetch_user_table_rating_update_daily,
-    has_bmz_scores,
-    has_fresh_user_rating_derived_data,
-    has_fresh_user_table_rating_derived_data,
 )
 from app.services.score_history import is_play_count_only_update
 from app.services.table_level_order import (
@@ -56,24 +53,9 @@ from app.services.table_level_order import (
 from app.services.table_level_order import (
     split_table_level_order as _split_table_level_order,
 )
-from app.utils.bmz_events import (
-    baseline_score,
-    bmz_baseline_sql,
-    bmz_event_metric_sql,
-    bmz_play_state_sql,
-    end_of_day,
-    event_score,
-    has_bmz_play_state,
-    state_before,
-)
 from app.utils.client_types import (
-    bmz_imported_event_sql,
-    bmz_lr2_import_sql,
-    eligible_score,
     judgment_family,
     score_client_filter,
-    score_event_order_sql,
-    score_event_sort_key,
     stats_client_type,
 )
 from app.utils.course_hashes import (
@@ -82,18 +64,20 @@ from app.utils.course_hashes import (
     match_course_hash_key,
 )
 from app.utils.course_notes import course_notes_total
+from app.utils.response_cache import ResponseCache
 from app.utils.score_rank import max_minus_score, notes_from_judgments
+from app.utils.timing import timed_endpoint
 
 router = APIRouter(prefix="/analysis", tags=["analysis"])
-_RATING_UPDATES_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
-_RATING_UPDATES_AGG_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
-_RATING_BREAKDOWN_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_RATING_UPDATES_CACHE: ResponseCache[tuple[Any, ...], dict[str, Any]] = ResponseCache(2048, 3600)
+_RATING_UPDATES_AGG_CACHE: ResponseCache[tuple[Any, ...], dict[str, Any]] = ResponseCache(2048, 3600)
+_RATING_BREAKDOWN_CACHE: ResponseCache[tuple[Any, ...], dict[str, Any]] = ResponseCache(2048, 3600)
 _CUSTOM_RANGE_MAX_DAYS = 730
 
 
 def _non_no_play_score_filter():
     """Return a filter that excludes persisted NO PLAY rows while preserving score-only rows."""
-    return and_(or_(UserScore.clear_type.is_(None), UserScore.clear_type != 0), eligible_score(UserScore))
+    return or_(UserScore.clear_type.is_(None), UserScore.clear_type != 0)
 
 
 def _rating_count_map(rows: list[dict[str, Any]]) -> dict[str, int]:
@@ -104,6 +88,69 @@ def _rating_count_map(rows: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
+async def _published_aggregate_status(user_id, ranking_tables, db):
+    """Check all published tables without replaying score history."""
+    from app.routers.rankings import _published_tables_status
+
+    return await _published_tables_status(
+        user_id, [table.table_id for table in ranking_tables], get_ranking_config(), db,
+    )
+
+
+async def _read_published_aggregate(user_id, ranking_tables, config, from_date, to_date, target_date, db):
+    """Read aggregate rows and their published identity from one snapshot."""
+    from app.routers.rankings import _load_build_rows, _table_build_compatible
+    from app.services.rating_derived_data import _ranking_config_fingerprint
+
+    engine = db.bind if hasattr(db.bind, "connect") else db.bind.engine
+    # These are GET-only sessions; preserve already loaded objects for the caller.
+    expire_on_commit = db.sync_session.expire_on_commit
+    db.sync_session.expire_on_commit = False
+    try:
+        await db.commit()
+    finally:
+        db.sync_session.expire_on_commit = expire_on_commit
+    async with engine.connect() as connection:
+        await connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        async with AsyncSession(bind=connection, expire_on_commit=False) as snapshot:
+            state = await snapshot.get(UserRankingRecalcState, user_id)
+            compatible = state is not None
+            build_identity = []
+            derived_rows, rankings = await _load_build_rows(user_id, snapshot)
+            fingerprint = _ranking_config_fingerprint(config)
+            for table in ranking_tables:
+                if not _table_build_compatible(table.table_id, state, derived_rows, rankings, fingerprint):
+                    compatible = False
+                derived = derived_rows.get(table.table_id)
+                build_identity.append((
+                    table.table_id,
+                    derived.schema_version if derived else None,
+                    derived.config_fingerprint if derived else None,
+                    derived.source_version if derived else None,
+                    derived.rating_content_revision if derived else None,
+                ))
+            pending = state is None or not compatible or (
+                not state.legacy and state.requested_version > state.applied_version
+            )
+            generation = state.applied_version if state else None
+            publication = state.published_version if state else None
+            cache_key = (user_id, tuple(build_identity), generation, publication, pending, compatible, from_date, to_date, target_date)
+            cached = _RATING_UPDATES_AGG_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+            if target_date is not None:
+                response = {
+                    "date": target_date.isoformat(),
+                    "count": await fetch_user_rating_update_count_for_date(user_id, target_date, snapshot) if compatible else 0,
+                    "tables": await fetch_user_rating_update_tables_for_date(user_id, target_date, ranking_tables, snapshot) if compatible else [],
+                }
+            else:
+                response = {"dates": await fetch_user_rating_update_daily(user_id, from_date, to_date, snapshot) if compatible else []}
+            response.update(pending=pending, generation_identity=generation, published_version=publication)
+            _RATING_UPDATES_AGG_CACHE[cache_key] = response
+            return response
+
+
 async def _fetch_aggregated_rating_update_rows(
     target_user: User,
     ranking_tables,
@@ -111,23 +158,15 @@ async def _fetch_aggregated_rating_update_rows(
     to_date: date_cls,
     db: AsyncSession,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Return overview rating-update rows and whether derived data is pending."""
-    table_ids = [table.table_id for table in ranking_tables]
-    if not table_ids:
+    """Return published overview rating-update rows and pending status."""
+    if not ranking_tables:
         return [], False
-    use_derived = await has_fresh_user_rating_derived_data(target_user.id, table_ids, db)
-    if use_derived:
-        return await fetch_user_rating_update_daily(target_user.id, from_date, to_date, db), False
-
-    if await has_bmz_scores(target_user.id, db):
-        payload = await compute_rating_updates_aggregated(
-            user_id=target_user.id, ranking_tables=ranking_tables, db=db,
-            from_date=from_date, to_date=to_date,
-            excluded_dates=rating_update_excluded_dates(target_user.first_synced_at),
-        )
-        return payload.get("dates", []), False
-
-    return [], True
+    user_id = target_user.id
+    await _published_aggregate_status(user_id, ranking_tables, db)
+    response = await _read_published_aggregate(
+        user_id, ranking_tables, get_ranking_config(), from_date, to_date, None, db,
+    )
+    return response["dates"], response["pending"]
 
 
 async def _resolve_target_user(
@@ -162,7 +201,6 @@ def _initial_sync_exclusion_filters(user: User) -> list:
             conditions.append(
                 or_(
                     not_(score_client_filter(UserScore.client_type, client_type)),
-                    not_(bmz_lr2_import_sql(UserScore.options)) if client_type == "bmz" else False,
                     UserScore.synced_at > cutoff,
                 )
             )
@@ -174,28 +212,18 @@ def _find_prev_row(
     target: UserScore,
     rows_map: dict[tuple, list],
 ) -> "UserScore | None":
-    """Return the prior state of the same fumen+client that target is compared with."""
-    if has_bmz_play_state(target.client_type, target.options):
-        return baseline_score(target)
-    return _find_earlier_row(target, rows_map)
-
-
-def _find_earlier_row(
-    target: UserScore,
-    rows_map: dict[tuple, list],
-) -> "UserScore | None":
-    """Return the stored row immediately before target for the same fumen+client."""
+    """Return the row immediately before target in timeline for the same fumen+client."""
     hash_key = target.fumen_sha256 or target.fumen_md5
     key = (hash_key, target.client_type)
-    if not (target.recorded_at or target.synced_at):
+    target_ts = target.recorded_at or target.synced_at
+    if not target_ts:
         return None
-    target_ts = score_event_sort_key(target.recorded_at, target.synced_at, target.options)
     prev = None
     for r in rows_map.get(key, []):
         if r.id == target.id:
             continue
-        r_ts = score_event_sort_key(r.recorded_at, r.synced_at, r.options)
-        if r_ts < target_ts and (prev is None or r_ts > score_event_sort_key(prev.recorded_at, prev.synced_at, prev.options)):
+        r_ts = r.recorded_at or r.synced_at
+        if r_ts and r_ts < target_ts:
             prev = r
     return prev
 
@@ -214,27 +242,17 @@ def _find_course_prev_row(
     target: UserScore,
     rows_map: dict[tuple, list],
 ) -> "UserScore | None":
-    """Return the prior state of the same course (fumen_hash_others) + client."""
-    if has_bmz_play_state(target.client_type, target.options):
-        return baseline_score(target)
-    return _find_earlier_course_row(target, rows_map)
-
-
-def _find_earlier_course_row(
-    target: UserScore,
-    rows_map: dict[tuple, list],
-) -> "UserScore | None":
-    """Return the stored row immediately before target for the same course + client."""
+    """Return the row immediately before target for the same course (fumen_hash_others) + client."""
     key = (target.fumen_hash_others, target.client_type)
-    if not (target.recorded_at or target.synced_at):
+    target_ts = target.recorded_at or target.synced_at
+    if not target_ts:
         return None
-    target_ts = score_event_sort_key(target.recorded_at, target.synced_at, target.options)
     prev = None
     for r in rows_map.get(key, []):
         if r.id == target.id:
             continue
-        r_ts = score_event_sort_key(r.recorded_at, r.synced_at, r.options)
-        if r_ts < target_ts and (prev is None or r_ts > score_event_sort_key(prev.recorded_at, prev.synced_at, prev.options)):
+        r_ts = r.recorded_at or r.synced_at
+        if r_ts and r_ts < target_ts:
             prev = r
     return prev
 
@@ -409,32 +427,6 @@ def _build_fumen_aggregate(
     return aggregated
 
 
-async def _get_ranking_aggregate_version(
-    user: User,
-    db: AsyncSession,
-) -> tuple[str | None, str | None]:
-    """Return `(max_synced_at, max_calculated_at)` across ranking tables for cache keys."""
-    synced_row = await db.execute(
-        select(func.max(UserScore.synced_at)).where(UserScore.user_id == user.id)
-    )
-    max_synced_at = synced_row.scalar_one_or_none()
-
-    calculated_row = await db.execute(
-        text("""
-            SELECT MAX(calculated_at)
-            FROM user_rankings
-            WHERE user_id = :user_id
-        """),
-        {"user_id": str(user.id)},
-    )
-    max_calculated_at = calculated_row.scalar_one_or_none()
-
-    return (
-        max_synced_at.isoformat() if max_synced_at else None,
-        max_calculated_at.isoformat() if max_calculated_at else None,
-    )
-
-
 @router.get("/summary")
 async def get_play_summary(
     client_type: str | None = Query(None, description="Filter by client: lr2, beatoraja"),
@@ -449,7 +441,7 @@ async def get_play_summary(
     """
     target_user = await _resolve_target_user(user_id, current_user, db)
 
-    base_filter = [UserScore.user_id == target_user.id, eligible_score(UserScore)]
+    base_filter = [UserScore.user_id == target_user.id]
     if client_type:
         base_filter.append(score_client_filter(UserScore.client_type, client_type))
 
@@ -501,7 +493,7 @@ async def get_play_summary(
 
     rule_counts_result = await db.execute(
         select(UserScore.client_type, func.count(func.distinct(func.coalesce(UserScore.fumen_sha256, UserScore.fumen_md5))))
-        .where(UserScore.user_id == target_user.id, score_client_filter(UserScore.client_type, "bmz"), eligible_score(UserScore))
+        .where(UserScore.user_id == target_user.id, score_client_filter(UserScore.client_type, "bmz"))
         .group_by(UserScore.client_type)
     )
     bmz_rule_counts = {ct: count for ct, count in rule_counts_result.all()}
@@ -527,15 +519,15 @@ def _build_activity_subquery(user: User, client_type: str | None = None):
 
     Aggregation rules:
     - Courses (fumen_hash_others) are included.
-    - LR2 and Beatoraja retain their shared comparison timeline. Each BMZ rule
-      compares against the accepted state embedded in its rows, if recorded.
-    - First-play numbering and per-day chart counting stay unified across clients.
-    - rn_in_day prioritizes actual native improvements, then newest event order,
-      so a later import/native tie cannot hide an earlier native improvement.
+    - client_type is excluded from the partition key → LR2 and Beatoraja records
+      for the same fumen are treated as one item (unified basis).
+    - rn_in_day: row_number descending within (user, hash, day); rn_in_day == 1
+      selects the single latest record per item per day, preventing double-counting
+      when the same fumen is played multiple times on the same day.
 
     Returns a subquery with columns:
         day (DATE), synced_at, client_type,
-        clear_type, exscore, min_bp, max_combo (as of the play),
+        clear_type, exscore, min_bp, max_combo,
         prev_ct, prev_ex, prev_bp, prev_mc, rn, rn_in_day
     """
     effective_ts = func.coalesce(UserScore.recorded_at, UserScore.synced_at)
@@ -546,64 +538,43 @@ def _build_activity_subquery(user: User, client_type: str | None = None):
     )
     # Unified window: no client_type — LR2/Beatoraja share the same timeline
     window_spec = dict(
-        partition_by=[UserScore.user_id, hash_col],
-        order_by=[effective_ts, score_event_order_sql(UserScore.options)],
-    )
-    lag_window = dict(
         partition_by=[UserScore.user_id, hash_col, case((score_client_filter(UserScore.client_type, "bmz"), UserScore.client_type), else_="legacy")],
-        order_by=window_spec["order_by"],
+        order_by=[effective_ts],
+    )
+    # Day-level window: latest record per (item, day); desc order → rn_in_day=1 is newest
+    window_day = dict(
+        partition_by=[*window_spec["partition_by"], day_col],
+        order_by=[effective_ts.desc()],
     )
 
     inner_filters: list = [UserScore.user_id == user.id, _non_no_play_score_filter()]
     if client_type:
         inner_filters.append(score_client_filter(UserScore.client_type, client_type))
 
-    has_play_state = bmz_play_state_sql(UserScore.client_type, UserScore.options)
-
-    def as_of_play(column: Any, field: str) -> Any:
-        return bmz_event_metric_sql(UserScore.client_type, UserScore.options, column, field)
-
-    def previous(column: Any, field: str) -> Any:
-        return case(
-            (has_play_state, bmz_baseline_sql(UserScore.options, field)),
-            else_=func.lag(column).over(**lag_window),
-        )
-
-    timeline = (
+    return (
         select(
             day_col.label("day"),
-            hash_col.label("hash_key"),
-            effective_ts.label("effective_ts"),
             UserScore.synced_at,
             UserScore.client_type,
-            UserScore.options,
-            as_of_play(UserScore.clear_type, "clear_type").label("clear_type"),
-            as_of_play(UserScore.exscore, "exscore").label("exscore"),
-            as_of_play(UserScore.min_bp, "min_bp").label("min_bp"),
-            as_of_play(UserScore.max_combo, "max_combo").label("max_combo"),
-            previous(UserScore.clear_type, "clear_type").label("prev_ct"),
-            previous(UserScore.exscore, "exscore").label("prev_ex"),
-            previous(UserScore.min_bp, "min_bp").label("prev_bp"),
-            previous(UserScore.max_combo, "max_combo").label("prev_mc"),
+            UserScore.clear_type,
+            UserScore.exscore,
+            UserScore.min_bp,
+            UserScore.max_combo,
+            func.lag(UserScore.clear_type).over(**window_spec).label("prev_ct"),
+            func.lag(UserScore.exscore).over(**window_spec).label("prev_ex"),
+            func.lag(UserScore.min_bp).over(**window_spec).label("prev_bp"),
+            func.lag(UserScore.max_combo).over(**window_spec).label("prev_mc"),
             func.row_number().over(**window_spec).label("rn"),
+            func.row_number().over(**window_day).label("rn_in_day"),
         )
         .where(*inner_filters)
     ).subquery()
-    native_improvement = and_(
-        not_(bmz_imported_event_sql(timeline.c.client_type, timeline.c.options)),
-        _improvement_filter(timeline),
-    )
-    return select(*timeline.c, func.row_number().over(
-        partition_by=[timeline.c.hash_key, timeline.c.day],
-        order_by=[func.coalesce(native_improvement, False).desc(), timeline.c.effective_ts.desc(), score_event_order_sql(timeline.c.options).desc()],
-    ).label("rn_in_day")).subquery()
 
 
 def _improvement_filter(subq):
     """Return a SQLAlchemy expression that is True when the row improved at least one
     of the four tracked metrics compared with the immediately preceding state.
     First plays (rn == 1) are excluded — they are counted separately as new_plays.
-    An embedded BMZ baseline is not a played chart, so it does not change that.
     """
     return and_(
         subq.c.rn > 1,
@@ -628,7 +599,6 @@ def _initial_sync_exclusion_for_subq(user: User, subq) -> list:
             conditions.append(
                 or_(
                     not_(score_client_filter(subq.c.client_type, client_type)),
-                    not_(bmz_lr2_import_sql(subq.c.options)) if client_type == "bmz" else False,
                     subq.c.synced_at > cutoff,
                 )
             )
@@ -655,7 +625,7 @@ async def _get_daily_plays(
     )
     delta = func.greatest(0, h.playcount - func.coalesce(lag_pc, h.playcount))
 
-    filters: list = [h.user_id == user.id]
+    filters: list = [h.user_id == user.id, h.client_type != "bmz"]
     if client_type:
         filters.append(h.client_type == stats_client_type(client_type))
 
@@ -671,7 +641,43 @@ async def _get_daily_plays(
         .where(inner.c.day >= from_date, inner.c.day < until_date)
         .group_by(inner.c.day)
     )
-    return {str(r.day): int(r.plays or 0) for r in result.all()}
+    daily = {str(r.day): int(r.plays or 0) for r in result.all()}
+    if client_type is not None and stats_client_type(client_type) != "bmz":
+        return daily
+
+    bmz = await _get_bmz_daily_plays(user, client_type, from_date, until_date, db)
+    for day, count in bmz.items():
+        daily[day] = daily.get(day, 0) + count
+    return daily
+
+
+async def _get_bmz_daily_plays(user: User, client_type: str | None, from_date, until_date, db: AsyncSession) -> dict[str, int]:
+    """Return UTC play-date deltas from each BMZ chart and rule timeline."""
+    # BMZ counters are recorded by play date. Keep each rule/chart timeline
+    # independent and exclude course summaries since their stages already count.
+    score = UserScore
+    play_day = cast(func.timezone("UTC", score.recorded_at), Date)
+    preceding = func.lag(score.play_count, 1, 0).over(
+        partition_by=[score.client_type, score.fumen_sha256],
+        order_by=[score.recorded_at, score.id],
+    )
+    snapshots = select(
+        play_day.label("day"),
+        func.greatest(0, score.play_count - preceding).label("delta"),
+    ).where(
+        score.user_id == user.id,
+        score_client_filter(score.client_type, client_type or "bmz"),
+        score.fumen_sha256.is_not(None),
+        score.fumen_hash_others.is_(None),
+        score.recorded_at.is_not(None),
+        score.play_count.is_not(None),
+    ).subquery()
+    result = await db.execute(
+        select(snapshots.c.day, func.sum(snapshots.c.delta).label("plays"))
+        .where(snapshots.c.day >= from_date, snapshots.c.day < until_date)
+        .group_by(snapshots.c.day)
+    )
+    return {str(row.day): int(row.plays or 0) for row in result.all()}
 
 
 async def _get_daily_goals_achieved(
@@ -821,7 +827,7 @@ async def _get_day_stats(
     )
     rows = result.all()
 
-    total_playcount = sum(int(r.delta_pc or 0) for r in rows)
+    total_playcount = sum(int(r.delta_pc or 0) for r in rows if r.client_type != "bmz")
     total_playtime = sum(int(r.delta_pt or 0) for r in rows)
     total_notes_hit = 0
     for r in rows:
@@ -840,7 +846,7 @@ async def _get_day_stats(
     # because delta_pt/delta_pc for that row is artificially 0 (COALESCE trick),
     # not a real "no change". Distinguish from genuine delta=0 (playtime unchanged).
     has_first_sync_row = any(r.prev_judgments is None for r in rows)
-    playcount_uncertain = has_first_sync_row
+    playcount_uncertain = any(r.prev_judgments is None and r.client_type != "bmz" for r in rows)
     playtime_uncertain = has_first_sync_row
     notes_hit_uncertain = has_first_sync_row
     uncertain_reason = "first_sync" if has_first_sync_row else None
@@ -865,6 +871,14 @@ async def _get_day_stats(
         unreliable_row.has_reliable_lr2
     )
 
+    bmz_plays = None
+    if client_type is None or stats_client_type(client_type) == "bmz":
+        # Match the calendar's played-day counts, while retaining the sync-day
+        # playtime and judgment deltas from the player statistics.
+        bmz_counts = await _get_bmz_daily_plays(user, client_type, target_date, next_date, db)
+        bmz_plays = bmz_counts.get(date_str)
+        total_playcount += bmz_plays or 0
+
     return {
         "playcount": total_playcount,
         "playcount_uncertain": playcount_uncertain,
@@ -875,7 +889,7 @@ async def _get_day_stats(
         "playtime_uncertain_reason": uncertain_reason,
         "notes_hit_uncertain": notes_hit_uncertain,
         "notes_hit_uncertain_reason": uncertain_reason,
-        "has_rows": bool(rows),
+        "has_rows": bool(rows) or bmz_plays is not None,
         "player_stats_unreliable": player_stats_unreliable,
         "player_stats_unreliable_reason": (
             "lr2_player_stats_self_inconsistent" if player_stats_unreliable else None
@@ -884,6 +898,7 @@ async def _get_day_stats(
 
 
 @router.get("/heatmap")
+@timed_endpoint("api.analysis.heatmap")
 async def get_activity_heatmap(
     year: int = Query(default=0, description="Year (0 = current year)"),
     client_type: str | None = Query(None, description="Filter by client: lr2, beatoraja"),
@@ -908,7 +923,6 @@ async def get_activity_heatmap(
     outer_filters = [
         subq.c.day >= start.date(),
         subq.c.day < end.date(),
-        not_(bmz_imported_event_sql(subq.c.client_type, subq.c.options)),
     ]
     outer_filters.extend(_initial_sync_exclusion_for_subq(target_user, subq))
 
@@ -975,6 +989,7 @@ async def get_activity_heatmap(
 
 
 @router.get("/activity")
+@timed_endpoint("api.analysis.activity")
 async def get_activity_bar(
     days: int | None = Query(default=None, ge=7, le=365, description="Number of recent days"),
     from_: date_cls | None = Query(None, alias="from", description="Inclusive start date"),
@@ -999,7 +1014,6 @@ async def get_activity_bar(
     outer_filters = [
         subq.c.day >= from_date,
         subq.c.day < until_date,
-        not_(bmz_imported_event_sql(subq.c.client_type, subq.c.options)),
     ]
     outer_filters.extend(_initial_sync_exclusion_for_subq(target_user, subq))
 
@@ -1053,7 +1067,53 @@ async def get_activity_bar(
     }
 
 
+async def _read_status_snapshot(
+    user_id: uuid.UUID, from_date: date_cls, to_date: date_cls, db: AsyncSession,
+) -> tuple[Any, list[dict[str, Any]]]:
+    """Read generation state and stored daily rows in ONE statement.
+
+    A single statement sees one snapshot even under READ COMMITTED, so the
+    returned publication identity always matches the rows, including while a
+    publication commits concurrently, without a second connection or round trip.
+    """
+    result = await db.execute(
+        select(
+            UserRankingRecalcState.requested_version,
+            UserRankingRecalcState.applied_version,
+            UserRankingRecalcState.published_version,
+            UserRankingRecalcState.legacy,
+            UserRatingUpdateDaily.effective_date,
+            UserRatingUpdateDaily.update_count,
+        )
+        .select_from(UserRankingRecalcState)
+        .outerjoin(
+            UserRatingUpdateDaily,
+            and_(
+                UserRatingUpdateDaily.user_id == UserRankingRecalcState.user_id,
+                UserRatingUpdateDaily.effective_date >= from_date,
+                UserRatingUpdateDaily.effective_date <= to_date,
+            ),
+        )
+        .where(UserRankingRecalcState.user_id == user_id)
+        .order_by(UserRatingUpdateDaily.effective_date.asc())
+    )
+    rows = result.all()
+    if not rows:
+        return None, []
+    first = rows[0]
+    state = SimpleNamespace(
+        requested_version=first.requested_version, applied_version=first.applied_version,
+        published_version=first.published_version, legacy=first.legacy,
+    )
+    return state, [
+        {"date": row.effective_date.isoformat(), "count": int(row.update_count)}
+        for row in rows
+        if row.effective_date is not None
+    ]
+
+
 @router.get("/rating-update-status")
+@timed_endpoint("api.analysis.rating_update_status")
 async def get_rating_update_status(
     from_: date_cls = Query(..., alias="from", description="Inclusive start date"),
     to: date_cls = Query(..., description="Inclusive end date"),
@@ -1074,15 +1134,24 @@ async def get_rating_update_status(
     table_ids = [table.table_id for table in ranking_cfg.tables]
     if not table_ids:
         return {"pending": False, "data": []}
-    use_derived = await has_fresh_user_rating_derived_data(target_user.id, table_ids, db)
-    if not use_derived:
-        return {"pending": True, "data": []}
+    state, rows = await _read_status_snapshot(target_user.id, from_, to, db)
+    if state is None:
+        from app.routers.sync import _schedule_ranking_recalculation
+        from app.services.recalc_generation import request_if_missing
 
-    rows = await fetch_user_rating_update_daily(target_user.id, from_, to, db)
-    return {"pending": False, "data": rows}
+        dispatch = await request_if_missing(db, target_user.id)
+        await db.commit()
+        if dispatch:
+            _schedule_ranking_recalculation(target_user.id)
+        state, rows = await _read_status_snapshot(target_user.id, from_, to, db)
+    pending = state is None or (not state.legacy and state.requested_version > state.applied_version)
+    return {"pending": pending, "data": rows,
+            "generation_identity": state.requested_version if state else None,
+            "published_version": state.published_version if state else None}
 
 
 @router.get("/rating-updates")
+@timed_endpoint("api.analysis.rating_updates")
 async def get_rating_updates(
     table_slug: str = Query(..., description="Ranking-enabled table slug"),
     year: int | None = Query(None, description="Whole-year heatmap mode"),
@@ -1108,83 +1177,62 @@ async def get_rating_updates(
     if table_cfg is None:
         raise HTTPException(status_code=404, detail=f"Table '{table_slug}' not found")
 
-    max_synced_at, calculated_at = await get_user_ranking_version(target_user.id, table_cfg.table_id, db)
-    excluded_dates = rating_update_excluded_dates(target_user.first_synced_at)
-    excluded_dates_key = tuple(sorted(excluded_dates))
-    cache_key = (
-        str(target_user.id),
-        table_slug,
-        year,
-        days,
-        date,
-        from_date,
-        to_date,
-        excluded_dates_key,
-        max_synced_at,
-        calculated_at,
+    from app.models.ranking import UserRanking, UserRatingDerivedState
+    from app.routers.rankings import (
+        _history_build_compatible,
+        _published_history_status,
     )
-    cached = _RATING_UPDATES_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+    from app.services.rating_derived_data import _ranking_config_fingerprint
+    from app.services.recalc_generation import live_read_snapshot
 
-    use_derived = await has_fresh_user_table_rating_derived_data(target_user.id, table_cfg.table_id, db)
-    if use_derived:
-        stored_rows = await fetch_user_table_rating_update_daily(
-            target_user.id,
-            table_cfg.table_id,
-            from_date,
-            to_date,
-            db,
-        )
-        payload = {
-            "dates": stored_rows,
-            "date": date.isoformat() if date else None,
-            "count": None,
-            "entries": [],
-            "top_n": table_cfg.top_n,
-        }
+    target_id = target_user.id
+    await _published_history_status(target_id, table_cfg.table_id, config, db)
+    async with live_read_snapshot(db, target_id, table_cfg.table_id) as (snapshot, state, user, table):
+        generation = state.requested_version if state else None
+        revision = table.rating_content_revision if table else None
+        excluded_dates = rating_update_excluded_dates(user.first_synced_at if user is not None else None)
+        ranking = await snapshot.get(UserRanking, (target_id, table_cfg.table_id))
+        calculated_at = ranking.calculated_at.isoformat() if ranking and ranking.calculated_at else None
+        fingerprint = _ranking_config_fingerprint(config)
         if date is not None:
-            payload["count"] = next((row["count"] for row in stored_rows if row["date"] == date.isoformat()), 0)
-            table_row = await db.execute(
-                select(DifficultyTable.symbol).where(DifficultyTable.id == table_cfg.table_id)
+            cache_key = (str(target_id), table_slug, date, generation, revision, state.published_version if state else None, fingerprint,
+                         tuple(sorted((client, day.isoformat()) for client, day in excluded_dates)))
+            cached = _RATING_UPDATES_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+            payload = await compute_rating_updates(
+                user_id=target_id, table_cfg=table_cfg, db=snapshot,
+                table_symbol=table.symbol if table and table.symbol else "",
+                target_date=date, excluded_dates=excluded_dates,
             )
-            table_symbol = table_row.scalar_one_or_none() or ""
-            detail_payload = await compute_rating_updates(
-                user_id=target_user.id,
-                table_cfg=table_cfg,
-                db=db,
-                table_symbol=table_symbol,
-                target_date=date,
-                excluded_dates=excluded_dates,
+            response = {"table_slug": table_slug, "calculated_at": calculated_at,
+                        "generation_identity": generation, "content_identity": revision, **payload}
+        else:
+            compatible = await _history_build_compatible(target_id, table_cfg.table_id, config, state, snapshot)
+            pending = state is None or not compatible or (
+                not state.legacy and state.requested_version > state.applied_version
             )
-            payload["entries"] = detail_payload["entries"]
-    else:
-        table_row = await db.execute(
-            select(DifficultyTable.symbol).where(DifficultyTable.id == table_cfg.table_id)
-        )
-        table_symbol = table_row.scalar_one_or_none() or ""
-        payload = await compute_rating_updates(
-            user_id=target_user.id,
-            table_cfg=table_cfg,
-            db=db,
-            table_symbol=table_symbol,
-            year=year,
-            days=days,
-            target_date=date,
-            from_date=from_date,
-            to_date=to_date,
-            excluded_dates=excluded_dates,
-        )
-    response = {
-        "table_slug": table_slug,
-        "calculated_at": calculated_at,
-        **payload,
-    }
-    _RATING_UPDATES_CACHE[cache_key] = response
-    return response
+            derived = await snapshot.get(UserRatingDerivedState, (target_id, table_cfg.table_id))
+            publication = state.published_version if state else None
+            cache_key = (str(target_id), table_slug, from_date, to_date, publication, pending,
+                         compatible, derived.config_fingerprint if derived else None)
+            cached = _RATING_UPDATES_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+            rows = await fetch_user_table_rating_update_daily(
+                target_id, table_cfg.table_id, from_date, to_date, snapshot,
+            ) if compatible else []
+            response = {"table_slug": table_slug, "calculated_at": calculated_at,
+                        "dates": rows, "date": None, "count": None, "entries": [],
+                        "top_n": table_cfg.top_n, "pending": pending,
+                        "generation_identity": state.applied_version if state else None,
+                        "published_version": publication}
+        _RATING_UPDATES_CACHE[cache_key] = response
+        return response
 
 
 @router.get("/rating-updates/aggregated")
+@timed_endpoint("api.analysis.rating_updates_aggregated")
 async def get_rating_updates_aggregated(
     year: int | None = Query(None, description="Whole-year heatmap mode"),
     days: int | None = Query(None, ge=1, le=365, description="Recent N days mode"),
@@ -1205,57 +1253,15 @@ async def get_rating_updates_aggregated(
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail="Ranking config not initialised") from exc
 
-    max_synced_at, max_calculated_at = await _get_ranking_aggregate_version(target_user, db)
-    excluded_dates = rating_update_excluded_dates(target_user.first_synced_at)
-    excluded_dates_key = tuple(sorted(excluded_dates))
-    cache_key = (
-        str(target_user.id),
-        year,
-        days,
-        date,
-        from_date,
-        to_date,
-        excluded_dates_key,
-        max_synced_at,
-        max_calculated_at,
+    target_id = target_user.id
+    await _published_aggregate_status(target_id, config.tables, db)
+    return await _read_published_aggregate(
+        target_id, config.tables, config, from_date, to_date, date, db,
     )
-    cached = _RATING_UPDATES_AGG_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    use_derived = await has_fresh_user_rating_derived_data(
-        target_user.id,
-        [table.table_id for table in config.tables],
-        db,
-    )
-    if use_derived:
-        if date is not None:
-            response = {
-                "date": date.isoformat(),
-                "count": await fetch_user_rating_update_count_for_date(target_user.id, date, db),
-                "tables": await fetch_user_rating_update_tables_for_date(target_user.id, date, config.tables, db),
-            }
-        else:
-            response = {
-                "dates": await fetch_user_rating_update_daily(target_user.id, from_date, to_date, db),
-            }
-    else:
-        response = await compute_rating_updates_aggregated(
-            user_id=target_user.id,
-            ranking_tables=config.tables,
-            db=db,
-            year=year,
-            days=days,
-            target_date=date,
-            from_date=from_date,
-            to_date=to_date,
-            excluded_dates=excluded_dates,
-        )
-    _RATING_UPDATES_AGG_CACHE[cache_key] = response
-    return response
 
 
 @router.get("/rating-breakdown")
+@timed_endpoint("api.analysis.rating_breakdown")
 async def get_rating_breakdown(
     table_slug: str = Query(..., description="Ranking-enabled table slug"),
     date: str = Query(..., description="YYYY-MM-DD detail mode"),
@@ -1275,40 +1281,39 @@ async def get_rating_breakdown(
     if table_cfg is None:
         raise HTTPException(status_code=404, detail=f"Table '{table_slug}' not found")
 
-    table_row = await db.execute(
-        select(DifficultyTable.symbol).where(DifficultyTable.id == table_cfg.table_id)
-    )
-    table_symbol = table_row.scalar_one_or_none() or ""
+    from app.services.rating_derived_data import _ranking_config_fingerprint
+    from app.services.recalc_generation import live_read_snapshot
 
-    max_synced_at, calculated_at = await get_user_ranking_version(target_user.id, table_cfg.table_id, db)
-    excluded_dates = rating_update_excluded_dates(target_user.first_synced_at)
-    excluded_dates_key = tuple(sorted(excluded_dates))
-    cache_key = (
-        str(target_user.id),
-        table_slug,
-        date,
-        excluded_dates_key,
-        max_synced_at,
-        calculated_at,
-    )
-    cached = _RATING_BREAKDOWN_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    response = await compute_rating_breakdown(
-        user_id=target_user.id,
-        table_cfg=table_cfg,
-        db=db,
-        table_symbol=table_symbol,
-        exp_level_step=config.exp_level_step,
-        target_date=date_cls.fromisoformat(date),
-        excluded_dates=excluded_dates,
-    )
-    _RATING_BREAKDOWN_CACHE[cache_key] = response
-    return response
+    target_id = target_user.id
+    async with live_read_snapshot(db, target_id, table_cfg.table_id) as (snapshot, state, user, table):
+        generation = state.requested_version if state else None
+        revision = table.rating_content_revision if table else None
+        excluded_dates = rating_update_excluded_dates(user.first_synced_at if user is not None else None)
+        cache_key = (
+            str(target_id), table_slug, date,
+            tuple(sorted((client, day.isoformat()) for client, day in excluded_dates)),
+            generation, revision, _ranking_config_fingerprint(config),
+        )
+        cached = _RATING_BREAKDOWN_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        response = await compute_rating_breakdown(
+            user_id=target_id,
+            table_cfg=table_cfg,
+            db=snapshot,
+            table_symbol=table.symbol if table and table.symbol else "",
+            exp_level_step=config.exp_level_step,
+            target_date=date_cls.fromisoformat(date),
+            excluded_dates=excluded_dates,
+        )
+        response["generation_identity"] = generation
+        response["content_identity"] = revision
+        _RATING_BREAKDOWN_CACHE[cache_key] = response
+        return response
 
 
 @router.get("/recent-updates")
+@timed_endpoint("api.analysis.recent_updates")
 async def get_recent_updates(
     limit: int = Query(default=20, ge=1, le=100),
     client_type: str | None = Query(None, description="Filter by client: lr2, beatoraja"),
@@ -1326,7 +1331,7 @@ async def get_recent_updates(
     """
     target_user = await _resolve_target_user(user_id, current_user, db)
     effective_ts = func.coalesce(UserScore.recorded_at, UserScore.synced_at)
-    recent_filter = [UserScore.user_id == target_user.id, _non_no_play_score_filter(), eligible_score(UserScore)]
+    recent_filter = [UserScore.user_id == target_user.id, _non_no_play_score_filter()]
     if client_type:
         recent_filter.append(score_client_filter(UserScore.client_type, client_type))
     recent_filter.extend(_initial_sync_exclusion_filters(target_user))
@@ -1340,10 +1345,10 @@ async def get_recent_updates(
     result = await db.execute(
         select(UserScore)
         .where(*recent_filter)
-        .order_by(effective_ts.desc(), score_event_order_sql(UserScore.options).desc())
+        .order_by(effective_ts.desc())
         .limit(effective_limit)
     )
-    entries = [event_score(row) for row in result.scalars().all()]
+    entries = result.scalars().all()
 
     # Collect hashes to look up song metadata (sha256 preferred, md5 as fallback for LR2)
     sha256s = [e.fumen_sha256 for e in entries if e.fumen_sha256]
@@ -1451,7 +1456,6 @@ async def get_recent_updates(
                 select(UserScore)
                 .where(
                     UserScore.user_id == target_user.id,
-                    eligible_score(UserScore),
                     UserScore.fumen_hash_others.is_(None),
                     _non_no_play_score_filter(),
                     combined_cond,
@@ -1502,7 +1506,6 @@ async def get_recent_updates(
             )
             .where(
                 subq_day.c.day == target_date_obj,
-                not_(bmz_imported_event_sql(subq_day.c.client_type, subq_day.c.options)),
                 *excl_day,
             )
         )
@@ -1558,34 +1561,17 @@ async def get_recent_updates(
             ranking_cfg = get_ranking_config()
         except RuntimeError:
             ranking_cfg = None
+        rating_updates_pending = False
         if ranking_cfg is not None:
-            use_derived = await has_fresh_user_rating_derived_data(
-                target_user.id,
-                [table.table_id for table in ranking_cfg.tables],
-                db,
+            target_id = target_user.id
+            await _published_aggregate_status(target_id, ranking_cfg.tables, db)
+            rating_summary = await _read_published_aggregate(
+                target_id, ranking_cfg.tables, ranking_cfg, target_date_obj, target_date_obj, target_date_obj, db,
             )
-            if use_derived:
-                day_summary_out["rating_updates"] = await fetch_user_rating_update_count_for_date(
-                    target_user.id,
-                    target_date_obj,
-                    db,
-                )
-                rating_update_tables_out = await fetch_user_rating_update_tables_for_date(
-                    target_user.id,
-                    target_date_obj,
-                    ranking_cfg.tables,
-                    db,
-                )
-            else:
-                aggregated_rating_payload = await compute_rating_updates_aggregated(
-                    user_id=target_user.id,
-                    ranking_tables=ranking_cfg.tables,
-                    db=db,
-                    target_date=target_date_obj,
-                    excluded_dates=rating_update_excluded_dates(target_user.first_synced_at),
-                )
-                day_summary_out["rating_updates"] = aggregated_rating_payload.get("count") or 0
-                rating_update_tables_out = aggregated_rating_payload.get("tables") or []
+            rating_updates_pending = rating_summary["pending"]
+            day_summary_out["rating_updates"] = rating_summary["count"]
+            rating_update_tables_out = rating_summary["tables"]
+        day_summary_out["rating_updates_pending"] = rating_updates_pending
 
     return {
         "updates": [
@@ -1628,17 +1614,6 @@ async def get_recent_updates(
     }
 
 
-def _course_event_clear_type(model: Any) -> Any:
-    """Use actual modern BMZ clear evidence while preserving legacy row semantics."""
-    native_clear = model.options["bmz_native_best"]["clear_type"].as_integer()
-    has_native_evidence = or_(
-        model.options["bmz_event_order"].as_integer().is_not(None),
-        native_clear.is_not(None),
-    )
-    return case(
-        (and_(score_client_filter(model.client_type, "bmz"), has_native_evidence), native_clear),
-        else_=model.clear_type,
-    )
 
 
 @router.get("/course-activity")
@@ -1658,7 +1633,7 @@ async def get_course_activity(
     """
     target_user = await _resolve_target_user(user_id, current_user, db)
     effective_ts = func.coalesce(UserScore.recorded_at, UserScore.synced_at)
-    event_clear_type = _course_event_clear_type(UserScore)
+    event_clear_type = UserScore.clear_type
 
     # First native clear is independent of the cumulative lamp state.
     # Keep prior native clears in the check even when hidden by first-sync policy.
@@ -1670,9 +1645,8 @@ async def get_course_activity(
             earlier.user_id == target_user.id,
             earlier.fumen_hash_others == UserScore.fumen_hash_others,
             earlier.client_type == UserScore.client_type,
-            _course_event_clear_type(earlier) >= 3,
-            eligible_score(earlier),
-            or_(earlier_effective_ts < effective_ts, and_(earlier_effective_ts == effective_ts, score_event_order_sql(earlier.options) < score_event_order_sql(UserScore.options))),
+            earlier.clear_type >= 3,
+            earlier_effective_ts < effective_ts,
         )
         .correlate(UserScore)
         .exists()
@@ -1682,7 +1656,6 @@ async def get_course_activity(
         UserScore.user_id == target_user.id,
         UserScore.fumen_hash_others.is_not(None),
         event_clear_type >= 3,  # exclude NO PLAY / FAILED / ASSIST EASY
-        eligible_score(UserScore),
         ~earlier_clear_exists,      # only the first clear (not re-clears or record updates)
     ]
 
@@ -1705,11 +1678,11 @@ async def get_course_activity(
     result = await db.execute(
         select(UserScore, event_clear_type.label("event_clear_type"))
         .where(*filters)
-        .order_by(effective_ts, score_event_order_sql(UserScore.options), UserScore.id)
+        .order_by(effective_ts.asc(), UserScore.id)
     )
     first_clear_groups: dict[tuple[str, str], list] = {}
     for row, clear_type in result.all():
-        # The earlier-clear predicate already limits each group to its first timestamp and event order.
+        # The earlier-clear predicate already limits each group to its first timestamp; ties collapse below.
         first_clear_groups.setdefault((row.fumen_hash_others, row.client_type), []).append((row, clear_type))
 
     lr2_index, bea_index, _ = await _build_course_indexes(db)
@@ -1755,7 +1728,6 @@ async def get_grade_distribution(
         UserScore.user_id == target_user.id,
         UserScore.fumen_hash_others.is_(None),  # exclude course records
         or_(UserScore.fumen_sha256.is_not(None), UserScore.fumen_md5.is_not(None)),
-        eligible_score(UserScore),
     ]
     if client_type:
         filters.append(score_client_filter(UserScore.client_type, client_type))
@@ -1807,7 +1779,6 @@ async def get_score_trend(
         .where(
             UserScore.user_id == current_user.id,
             UserScore.fumen_sha256 == fumen_sha256,
-            eligible_score(UserScore),
         )
         .order_by(effective_ts.desc())
         .limit(limit)
@@ -1816,7 +1787,7 @@ async def get_score_trend(
         query = query.where(score_client_filter(UserScore.client_type, client_type))
 
     result = await db.execute(query)
-    histories = [event_score(row) for row in result.scalars().all()]
+    histories = result.scalars().all()
 
     trend = [
         {
@@ -2003,7 +1974,6 @@ async def get_table_clear_distribution(
         UserScore.user_id == target_user.id,
         or_(*hash_filter),
         UserScore.fumen_hash_others.is_(None),  # exclude course records
-        eligible_score(UserScore),
     ]
     if client_type:
         score_filter.append(score_client_filter(UserScore.client_type, client_type))
@@ -2026,15 +1996,11 @@ async def get_table_clear_distribution(
             UserScore.min_bp,
             UserScore.max_combo,
             UserScore.play_count,
-            UserScore.options,
             UserScore.recorded_at,
             UserScore.synced_at,
         ).where(*score_filter)
     )
     score_rows = scores_result.all()
-    if as_of is not None:
-        # A lamp learned after the snapshot date must not appear in it.
-        score_rows = [state_before(row, end_of_day(as_of)) for row in score_rows]
 
     md5_to_sha256 = {
         fumen["md5"]: fumen["sha256"]
@@ -2179,7 +2145,7 @@ async def get_score_updates(
 
     # ── 1. Fetch most-recent row per (hash, client_type) ─────────────────────
     # Use ROW_NUMBER() to pick the latest row per (fumen_hash, client_type) group.
-    base_filters = [UserScore.user_id == target_user.id, _non_no_play_score_filter(), eligible_score(UserScore)]
+    base_filters = [UserScore.user_id == target_user.id, _non_no_play_score_filter()]
     if client_type:
         base_filters.append(score_client_filter(UserScore.client_type, client_type))
     base_filters.extend(_initial_sync_exclusion_filters(target_user))
@@ -2220,32 +2186,9 @@ async def get_score_updates(
         .order_by(effective_ts.desc())
     )
     best_rows = best_result.scalars().all()
-    # BMZ days can contain several segments. Retain an earlier real
-    # improvement when a later segment only ties a best accepted in between.
-    bmz_days = []
-    for row in best_rows:
-        if not row.client_type or not row.client_type.startswith("bmz_"):
-            continue
-        timestamp = row.recorded_at or row.synced_at
-        if timestamp is None:
-            continue
-        start = timestamp.replace(hour=0, minute=0, second=0, microsecond=0)
-        identity = UserScore.fumen_hash_others == row.fumen_hash_others if row.fumen_hash_others else (
-            UserScore.fumen_sha256 == row.fumen_sha256 if row.fumen_sha256 else UserScore.fumen_md5 == row.fumen_md5
-        )
-        bmz_days.append(and_(UserScore.client_type == row.client_type, identity, effective_ts >= start, effective_ts < start + timedelta(days=1)))
-    if bmz_days:
-        segment_rows = await db.execute(select(UserScore).where(
-            UserScore.user_id == target_user.id, eligible_score(UserScore),
-            _non_no_play_score_filter(), or_(*bmz_days),
-        ))
-        by_id = {row.id: row for row in best_rows}
-        by_id.update({row.id: row for row in segment_rows.scalars().all()})
-        best_rows = sorted(by_id.values(), key=lambda row: score_event_sort_key(row.recorded_at, row.synced_at, row.options), reverse=True)
-
     # ── 2. Separate course records from fumen records ─────────────────────────
-    fumen_best = [event_score(r) for r in best_rows if r.fumen_hash_others is None]
-    course_best = [event_score(r) for r in best_rows if r.fumen_hash_others is not None]
+    fumen_best = [r for r in best_rows if r.fumen_hash_others is None]
+    course_best = [r for r in best_rows if r.fumen_hash_others is not None]
 
     # ── 3. Build hash sets for bulk lookups ───────────────────────────────────
     sha256s = [r.fumen_sha256 for r in fumen_best if r.fumen_sha256]
@@ -2375,7 +2318,6 @@ async def get_score_updates(
                 select(UserScore)
                 .where(
                     UserScore.user_id == target_user.id,
-                    eligible_score(UserScore),
                     UserScore.fumen_hash_others.is_(None),
                     combined,
                     _non_no_play_score_filter(),
@@ -2404,7 +2346,6 @@ async def get_score_updates(
                 UserScore.user_id == target_user.id,
                 UserScore.fumen_hash_others.in_(course_hash_set),
                 _non_no_play_score_filter(),
-                eligible_score(UserScore),
                 *( [score_client_filter(UserScore.client_type, client_type)] if client_type else [] ),
             )
             .order_by(effective_ts.asc())
@@ -2466,9 +2407,7 @@ async def get_score_updates(
         return max_minus_score(row.exscore, notes)
 
     # Course updates (is_course=True) — clear_type / exscore / min_bp / play_count
-    course_processed = {metric: set() for metric in ("clear_type", "exscore", "min_bp", "play_count")}
     for r in course_best:
-        course_key = (r.fumen_hash_others, r.client_type)
         if r.clear_type is None and r.exscore is None and r.play_count is None:
             continue
         course = _match_course_from_indexes(r.fumen_hash_others or "", r.client_type or "", lr2_idx, bea_idx)
@@ -2503,7 +2442,7 @@ async def get_score_updates(
             "client_type": r.client_type,
             "recorded_at": _ts(r),
             "is_course": True,
-            "is_new_play": _find_earlier_course_row(r, course_prev_rows_map) is None,
+            "is_new_play": cprev is None,
             "course_name": course.name,
             "dan_title": course.dan_title or "",
             "options": r.options,
@@ -2529,15 +2468,13 @@ async def get_score_updates(
         if r.clear_type is not None:
             prev_ct = display_clear_type(cprev.clear_type, exscore=cprev.exscore, rate=cprev.rate) if cprev else None
             new_ct = display_clear_type(r.clear_type, exscore=r.exscore, rate=r.rate)
-            if (new_ct or 0) > (prev_ct or 0) and course_key not in course_processed["clear_type"]:
-                course_processed["clear_type"].add(course_key)
+            if (new_ct or 0) > (prev_ct or 0):
                 clear_type_updates.append({**course_base, "prev_clear_type": prev_ct, "new_clear_type": new_ct})
         if r.exscore is not None:
             prev_ex = cprev.exscore if cprev else None
             prev_rank = cprev.rank if cprev else None
             prev_rate = cprev.rate if cprev else None
-            if (r.exscore or 0) > (prev_ex or 0) and course_key not in course_processed["exscore"]:
-                course_processed["exscore"].add(course_key)
+            if (r.exscore or 0) > (prev_ex or 0):
                 exscore_updates.append({
                     **course_base,
                     "prev_exscore": prev_ex,
@@ -2552,13 +2489,11 @@ async def get_score_updates(
                 })
         if r.min_bp is not None:
             prev_bp = cprev.min_bp if cprev else None
-            if (prev_bp is None or r.min_bp < prev_bp) and course_key not in course_processed["min_bp"]:
-                course_processed["min_bp"].add(course_key)
+            if prev_bp is None or r.min_bp < prev_bp:
                 min_bp_updates.append({**course_base, "prev_min_bp": prev_bp, "new_min_bp": r.min_bp})
         if r.play_count is not None:
             prev_pc = cprev.play_count if cprev else None
-            if (prev_pc is None or r.play_count > prev_pc) and course_key not in course_processed["play_count"]:
-                course_processed["play_count"].add(course_key)
+            if prev_pc is None or r.play_count > prev_pc:
                 play_count_updates.append({
                     **course_base,
                     "prev_play_count": prev_pc,
@@ -2598,7 +2533,7 @@ async def get_score_updates(
             "client_type": aggregate.get("client_type") if aggregate else display_row.client_type,
             "recorded_at": _ts(r),
             "is_course": False,
-            "is_new_play": _find_earlier_row(r, prev_rows_map) is None,
+            "is_new_play": prev is None,
             "course_name": None,
             "dan_title": None,
             "options": display_row.options if is_stat_only else (aggregate.get("options") if aggregate else r.options),
@@ -2615,18 +2550,18 @@ async def get_score_updates(
         }
 
         if r.clear_type is not None and fk not in processed_ct:
+            processed_ct.add(fk)
             prev_ct = display_clear_type(prev.clear_type, exscore=prev.exscore, rate=prev.rate) if prev else None
             new_ct = display_clear_type(r.clear_type, exscore=r.exscore, rate=r.rate)
             if (new_ct or 0) > (prev_ct or 0):
-                processed_ct.add(fk)
                 clear_type_updates.append({**base, "prev_clear_type": prev_ct, "new_clear_type": new_ct, "best_min_bp": current_best_min_bp})
 
         if r.exscore is not None and fk not in processed_ex:
+            processed_ex.add(fk)
             prev_ex = prev.exscore if prev else None
             prev_rank = prev.rank if prev else None
             prev_rate = prev.rate if prev else None
             if (r.exscore or 0) > (prev_ex or 0):
-                processed_ex.add(fk)
                 exscore_updates.append({
                     **base,
                     "prev_exscore": prev_ex,
@@ -2641,21 +2576,21 @@ async def get_score_updates(
                 })
 
         if r.max_combo is not None and fk not in processed_mc:
+            processed_mc.add(fk)
             prev_mc = prev.max_combo if prev else None
             if (r.max_combo or 0) > (prev_mc or 0):
-                processed_mc.add(fk)
                 max_combo_updates.append({**base, "prev_max_combo": prev_mc, "new_max_combo": r.max_combo})
 
         if r.min_bp is not None and fk not in processed_bp:
+            processed_bp.add(fk)
             prev_bp = prev.min_bp if prev else None
             if prev_bp is None or r.min_bp < prev_bp:
-                processed_bp.add(fk)
                 min_bp_updates.append({**base, "prev_min_bp": prev_bp, "new_min_bp": r.min_bp})
 
         if r.play_count is not None and fk not in processed_pc:
+            processed_pc.add(fk)
             prev_pc = prev.play_count if prev else None
             if prev_pc is None or r.play_count > prev_pc:
-                processed_pc.add(fk)
                 play_count_updates.append({
                     **base,
                     "prev_play_count": prev_pc,

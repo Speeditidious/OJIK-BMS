@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import zip_longest
 from typing import TYPE_CHECKING, Any
@@ -32,7 +33,11 @@ async def upsert_fumens(db: AsyncSession, table_id: uuid.UUID, songs: list[dict]
     from sqlalchemy.dialects.postgresql import insert as pg_insert
 
     from app.models.fumen import Fumen, FumenTableEntry
+    from app.services.ranking_content import record_fumen_tables, record_tables
 
+    # Membership/level changes of this table; the commit applies a revision only
+    # when the table's content digest actually changed.
+    record_tables(db, [table_id])
     normalized = _normalize_song_rows(songs)
     if not normalized:
         return set()
@@ -177,6 +182,8 @@ async def upsert_fumens(db: AsyncSession, table_id: uuid.UUID, songs: list[dict]
             )
         )
 
+    # Identity changes (promotion, md5 fill on sha rows) affect every table of these fumens.
+    await record_fumen_tables(db, seen_fumen_ids)
     await _backfill_user_scores_for_hashes(db, sha256s=touched_sha256s, md5s=touched_md5s)
     await db.flush()
     return seen_fumen_ids
@@ -190,7 +197,9 @@ async def remove_stale_entries(db: AsyncSession, table_id: uuid.UUID, seen_fumen
     from sqlalchemy import delete
 
     from app.models.fumen import FumenTableEntry
+    from app.services.ranking_content import record_tables
 
+    record_tables(db, [table_id])
     stmt = delete(FumenTableEntry).where(FumenTableEntry.table_id == table_id)
     if seen_fumen_ids:
         stmt = stmt.where(FumenTableEntry.fumen_id.not_in(seen_fumen_ids))
@@ -306,7 +315,82 @@ async def _merge_duplicate_fumen(db: AsyncSession, *, canonical: Any, duplicate:
         text("UPDATE user_scores SET fumen_id = :canonical_id WHERE fumen_id = :duplicate_id"),
         {"canonical_id": canonical_id, "duplicate_id": duplicate_id},
     )
+    # Score identity moved without a content-digest change: force a new revision
+    # for every table of either fumen (before the duplicate's entries cascade away).
+    from app.services.ranking_content import record_fumen_tables
+
+    await record_fumen_tables(db, [canonical_id, duplicate_id], force=True)
     await db.execute(text("DELETE FROM fumens WHERE fumen_id = :duplicate_id"), {"duplicate_id": duplicate_id})
+
+
+async def _pair_md5_only_fumens_from_scores(
+    db: AsyncSession, md5s: set[str], *, score_ids: list[uuid.UUID] | None = None,
+) -> set[str]:
+    """Give md5-only fumens the sha256 that stored score rows pair them with.
+
+    This is the stored-evidence form of the sync sha256 backfill, which a
+    previously acknowledged (no longer resent) chart cannot trigger. Same
+    guards as the sync/script backfill: only ``sha256 IS NULL`` fumens and never
+    a sha256 another fumen already owns. Conflicting examined evidence is not paired.
+    The periodic scanner supplies a finite score-ID window; its evidence and
+    updates are both limited to that window.
+
+    Returns every sha256 the stored rows pair with these md5s, so the caller can
+    resolve those rows through the sha256 path exactly like sync resolution.
+    """
+    from sqlalchemy import text
+
+    from app.services.ranking_content import record_fumen_tables
+
+    if not md5s:
+        return set()
+    evidence_scope = " AND us.id = ANY(CAST(:score_ids AS uuid[]))" if score_ids is not None else ""
+    result = await db.execute(
+        text("""
+            WITH targets AS (
+                SELECT md5 FROM fumens WHERE md5 = ANY(:md5s) AND sha256 IS NULL
+            ),
+            evidence AS (
+                SELECT DISTINCT us.fumen_md5, us.fumen_sha256
+                FROM user_scores us
+                JOIN targets t ON t.md5 = us.fumen_md5
+                WHERE us.fumen_sha256 IS NOT NULL AND us.fumen_hash_others IS NULL
+        """ + evidence_scope + """
+            ),
+            by_md5 AS (
+                SELECT fumen_md5, MIN(fumen_sha256) AS fumen_sha256
+                FROM evidence GROUP BY fumen_md5 HAVING COUNT(DISTINCT fumen_sha256) = 1
+            ),
+            pairs AS (
+                SELECT MIN(fumen_md5) AS fumen_md5, fumen_sha256
+                FROM by_md5 GROUP BY fumen_sha256 HAVING COUNT(*) = 1
+            ),
+            paired AS (
+                UPDATE fumens f
+                   SET sha256 = p.fumen_sha256
+                  FROM pairs p
+                 WHERE f.md5 = p.fumen_md5
+                   AND f.sha256 IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM fumens f2 WHERE f2.sha256 = p.fumen_sha256)
+                RETURNING f.fumen_id
+            )
+            SELECT 'paired' AS kind, CAST(fumen_id AS text) AS value FROM paired
+            UNION ALL
+            SELECT 'evidence', fumen_sha256 FROM evidence
+        """),
+        {"md5s": sorted(md5s), **({"score_ids": [str(value) for value in score_ids]} if score_ids is not None else {})},
+    )
+    paired_ids: list[uuid.UUID] = []
+    evidence: set[str] = set()
+    for kind, value in result.all():
+        if kind == "paired":
+            paired_ids.append(uuid.UUID(value))
+        else:
+            evidence.add(value)
+    if paired_ids:
+        # Canonical identity changed, like the sync backfill: advance table revisions.
+        await record_fumen_tables(db, paired_ids)
+    return evidence
 
 
 async def _backfill_user_scores_for_hashes(
@@ -314,37 +398,134 @@ async def _backfill_user_scores_for_hashes(
     *,
     sha256s: set[str],
     md5s: set[str],
-) -> None:
-    """Fill user_scores.fumen_id for newly registered fumens touched by hashes."""
+    score_ids: list[uuid.UUID] | None = None,
+) -> int:
+    """Fill user_scores.fumen_id for newly registered fumens touched by hashes.
+
+    md5-only fumens are first paired with the sha256 stored score rows carry
+    (see ``_pair_md5_only_fumens_from_scores``), so rows that previously
+    resolved through a paired fumen resolve again without a client resend.
+
+    Newly resolved rows change other users' ranking inputs without changing a
+    table's content digest, so their tables are forced to a new revision. The
+    next normally requested or scheduled calculation then replays fully.
+    Returns the number of score rows resolved.
+    """
     from sqlalchemy import text
 
+    from app.services.ranking_content import record_fumen_tables
+
+    if score_ids is not None and not score_ids:
+        return 0
+    sha256s = set(sha256s) | await _pair_md5_only_fumens_from_scores(db, set(md5s), score_ids=score_ids)
+    score_scope = " AND us.id = ANY(CAST(:score_ids AS uuid[]))" if score_ids is not None else ""
+    scope_params = {"score_ids": [str(value) for value in score_ids]} if score_ids is not None else {}
+    resolved: set[Any] = set()
+    count = 0
     if sha256s:
-        await db.execute(
+        result = await db.execute(
             text("""
-                UPDATE user_scores us
-                SET fumen_id = f.fumen_id
-                FROM fumens f
-                WHERE us.fumen_id IS NULL
-                  AND us.fumen_hash_others IS NULL
-                  AND us.fumen_sha256 = f.sha256
-                  AND us.fumen_sha256 = ANY(:sha256s)
+                WITH updated AS (
+                    UPDATE user_scores us
+                    SET fumen_id = f.fumen_id
+                    FROM fumens f
+                    WHERE us.fumen_id IS NULL
+                      AND us.fumen_hash_others IS NULL
+                      AND us.fumen_sha256 = f.sha256
+                      AND us.fumen_sha256 = ANY(:sha256s)
+            """ + score_scope + """
+                    RETURNING us.fumen_id
+                )
+                SELECT fumen_id, count(*) FROM updated GROUP BY fumen_id
             """),
-            {"sha256s": sorted(sha256s)},
+            {"sha256s": sorted(sha256s), **scope_params},
         )
+        for fumen_id, rows in result.all():
+            resolved.add(fumen_id)
+            count += rows
     if md5s:
-        await db.execute(
+        result = await db.execute(
             text("""
-                UPDATE user_scores us
-                SET fumen_id = f.fumen_id
-                FROM fumens f
-                WHERE us.fumen_id IS NULL
-                  AND us.fumen_hash_others IS NULL
-                  AND us.fumen_sha256 IS NULL
-                  AND us.fumen_md5 = f.md5
-                  AND us.fumen_md5 = ANY(:md5s)
+                WITH updated AS (
+                    UPDATE user_scores us
+                    SET fumen_id = f.fumen_id
+                    FROM fumens f
+                    WHERE us.fumen_id IS NULL
+                      AND us.fumen_hash_others IS NULL
+                      AND us.fumen_sha256 IS NULL
+                      AND us.fumen_md5 = f.md5
+                      AND us.fumen_md5 = ANY(:md5s)
+            """ + score_scope + """
+                    RETURNING us.fumen_id
+                )
+                SELECT fumen_id, count(*) FROM updated GROUP BY fumen_id
             """),
-            {"md5s": sorted(md5s)},
+            {"md5s": sorted(md5s), **scope_params},
         )
+        for fumen_id, rows in result.all():
+            resolved.add(fumen_id)
+            count += rows
+    if resolved:
+        await record_fumen_tables(db, resolved, force=True)
+    return count
+
+
+@dataclass(frozen=True)
+class ScoreFumenRepairBatch:
+    """Progress of one bounded score-ID scan, including windows with no repairs."""
+
+    scanned: int
+    resolved: int
+    next_after: uuid.UUID | None
+    wrapped: bool
+
+
+_REPAIR_SCAN_SQL = """
+    SELECT id, fumen_sha256, fumen_md5, fumen_id,
+           fumen_hash_others IS NULL AS is_chart
+    FROM user_scores
+    WHERE id > CAST(:after_id AS uuid)
+    ORDER BY id
+    LIMIT :limit
+"""
+
+
+async def catch_up_unresolved_score_fumens(
+    db: AsyncSession, *, limit: int = 2000, after_id: uuid.UUID | None = None,
+) -> ScoreFumenRepairBatch:
+    """Scan and repair at most ``limit`` score rows using the primary-key index.
+
+    Advance through all rows, including unresolved charts without metadata, so
+    an unresolvable prefix cannot starve later records. The cursor wraps after
+    a complete sweep; late inserts and later metadata are revisited. It is an
+    optimization hint, never a freshness or lock authority. Evidence queries
+    and score updates are restricted to this same window, even for a hash with
+    many accumulated plays. Ordinary metadata writers still repair touched
+    hashes immediately. No score values or display timestamps are rewritten.
+    """
+    from sqlalchemy import text
+
+    if not 1 <= limit <= 2000:
+        raise ValueError("Repair scan limit must be between 1 and 2000")
+    rows = (await db.execute(
+        text(_REPAIR_SCAN_SQL), {"after_id": str(after_id or uuid.UUID(int=0)), "limit": limit},
+    )).all()
+    candidates = [row for row in rows if row.is_chart and (
+        row.fumen_id is None or (row.fumen_sha256 and row.fumen_md5)
+    )]
+    resolved = 0
+    if candidates:
+        resolved = await _backfill_user_scores_for_hashes(
+            db,
+            sha256s={row.fumen_sha256 for row in candidates if row.fumen_sha256},
+            md5s={row.fumen_md5 for row in candidates if row.fumen_md5},
+            score_ids=[row.id for row in candidates],
+        )
+    wrapped = len(rows) < limit
+    return ScoreFumenRepairBatch(
+        scanned=len(rows), resolved=resolved,
+        next_after=None if wrapped else rows[-1].id, wrapped=wrapped,
+    )
 
 
 async def _lookup_course_hash_pairs(
@@ -569,7 +750,9 @@ async def upsert_courses(
     from sqlalchemy import select
 
     from app.models.course import Course
+    from app.services.ranking_content import record_tables
 
+    record_tables(db, [table_id])
     result = await db.execute(
         select(Course).where(Course.source_table_id == table_id)
     )

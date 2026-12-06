@@ -5,7 +5,6 @@ Revises: 0038
 Create Date: 2026-05-27
 """
 
-import sqlalchemy as sa
 from alembic import op
 
 
@@ -16,9 +15,10 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column(
-        "oauth_accounts",
-        sa.Column("discord_avatar_hash", sa.String(128), nullable=True),
+    # Some initial-schema snapshots already contain this column.
+    op.execute(
+        "ALTER TABLE oauth_accounts ADD COLUMN IF NOT EXISTS "
+        "discord_avatar_hash VARCHAR(128)"
     )
     op.execute(
         """

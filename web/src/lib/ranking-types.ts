@@ -69,6 +69,7 @@ export interface RankingContribution {
 export interface MyRankData {
   table_slug: string;
   status: "ok" | "pending" | "no_scores";
+  pending?: boolean;
   exp: number;
   exp_level: number;
   is_max_level: boolean;
@@ -167,6 +168,7 @@ export interface RankingHistoryResponse {
   from: string;
   to: string;
   points: RankingHistoryPoint[];
+  pending?: boolean;
 }
 
 export interface RatingBreakdownSummaryPoint {
@@ -189,6 +191,7 @@ export interface BmsforceBreakdown {
 
 export interface RatingBreakdownResponse {
   date: string;
+  generation_identity?: string | number | null;
   previous: RatingBreakdownSummaryPoint;
   current: RatingBreakdownSummaryPoint;
   exp_contributions: RankingContributionEntry[];

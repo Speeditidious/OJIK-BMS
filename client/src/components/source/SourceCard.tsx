@@ -295,38 +295,31 @@ export function SourceCard({
     }
   }
 
-  const body = (
-    <>
-      {collapsible ? (
-        <div className="source-card-status">
-          <Badge tone={statusTone}>{statusLabel}</Badge>
-        </div>
-      ) : null}
+  // Rev 23 keeps no BMZ checkpoints; the profile UUID is stored by the first completed BMZ run.
+  const showBmzFirstSyncNote = client === "bmz" && !config.bmz_player_uuid;
 
-      {client === "bmz" && !config.bmz_last_synced_at ? <BmzFirstSyncNote /> : null}
-
-      <div className="source-card-paths">
-        {fields.map((field) => (
-          <PathField
-            key={field.pathKey as string}
-            label={t(field.labelKey)}
-            value={(config[field.pathKey] as string) ?? ""}
-            inputName={`ojik-${field.pathKey as string}`}
-            onChange={(next) =>
-              setFieldValue(field, next || null)
-            }
-            onBrowse={() => handleBrowse(field)}
-            onDrop={(hint) => handleFieldDrop(field, hint)}
-            dropTargetKey={field.pathKey as string}
-            dropOver={activeDropKey === field.pathKey}
-            required={field.required}
-            hint={t(field.hintKey)}
-            validity={validityMap[field.pathKey as string] ?? null}
-            disabled={disabled}
-          />
-        ))}
-      </div>
-    </>
+  const paths = (
+    <div className="source-card-paths">
+      {fields.map((field) => (
+        <PathField
+          key={field.pathKey as string}
+          label={t(field.labelKey)}
+          value={(config[field.pathKey] as string) ?? ""}
+          inputName={`ojik-${field.pathKey as string}`}
+          onChange={(next) =>
+            setFieldValue(field, next || null)
+          }
+          onBrowse={() => handleBrowse(field)}
+          onDrop={(hint) => handleFieldDrop(field, hint)}
+          dropTargetKey={field.pathKey as string}
+          dropOver={activeDropKey === field.pathKey}
+          required={field.required}
+          hint={t(field.hintKey)}
+          validity={validityMap[field.pathKey as string] ?? null}
+          disabled={disabled}
+        />
+      ))}
+    </div>
   );
 
   return (
@@ -364,7 +357,13 @@ export function SourceCard({
         </header>
       )}
       <div id={bodyId} className="source-card-body" hidden={!isOpen}>
-        {body}
+        {collapsible ? (
+          <div className="source-card-status">
+            <Badge tone={statusTone}>{statusLabel}</Badge>
+          </div>
+        ) : null}
+        {showBmzFirstSyncNote ? <BmzFirstSyncNote /> : null}
+        {paths}
       </div>
     </article>
   );

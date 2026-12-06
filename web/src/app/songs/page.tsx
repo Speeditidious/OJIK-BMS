@@ -22,7 +22,7 @@ import { useFumensList } from "@/hooks/use-fumens-list";
 import { useAuthStore } from "@/stores/auth";
 import { api } from "@/lib/api";
 import { SONG_ENUM_OPTIONS } from "@/lib/songs-search-core.mjs";
-import type { DifficultyTable, FumenSearchField, FumenSearchMode } from "@/types";
+import type { DifficultyTable, FumenSearchField, FumenSearchMode, FumenSortKey } from "@/types";
 
 const FUMEN_FIELD_DEFS = [
   { value: "title_artist", labelKey: "songs.fields.titleArtist", group: "fumen" },
@@ -78,7 +78,7 @@ function SongsPageContent() {
     searchMode: (sp.get("search_mode") === "regex" ? "regex" : "basic") as FumenSearchMode,
   });
   const [page, setPage] = useState(parseInt(sp.get("page") ?? "1", 10));
-  const [sortBy, setSortBy] = useState<string>((sp.get("sort") ?? "title"));
+  const [sortBy, setSortBy] = useState<FumenSortKey>((sp.get("sort") ?? "title") as FumenSortKey);
   const [sortDir, setSortDir] = useState<"asc" | "desc">((sp.get("dir") as "asc" | "desc") ?? "asc");
 
   // URL sync
@@ -123,7 +123,7 @@ function SongsPageContent() {
     setPage(1);
   }
 
-  function handleSort(key: FumenSearchField | "level" | "players", dir: "asc" | "desc") {
+  function handleSort(key: FumenSortKey, dir: "asc" | "desc") {
     setSortBy(key);
     setSortDir(dir);
     setPage(1);

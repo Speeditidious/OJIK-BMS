@@ -166,6 +166,7 @@ async def db_session():
                 level_order JSON,
                 display_level_order JSON,
                 non_regular_level_order JSON,
+                rating_content_revision INTEGER NOT NULL DEFAULT 0,
                 created_at DATETIME,
                 updated_at DATETIME
             )
@@ -181,6 +182,7 @@ async def db_session():
             """
             CREATE TABLE users (
                 id CHAR(32) PRIMARY KEY,
+                sync_cache_version INTEGER NOT NULL DEFAULT 0,
                 username VARCHAR(64) NOT NULL,
                 bio VARCHAR(500),
                 is_active BOOLEAN NOT NULL DEFAULT 1,

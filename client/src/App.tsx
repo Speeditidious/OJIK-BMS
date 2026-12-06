@@ -47,6 +47,7 @@ export default function App() {
   const [sessionExpired, setSessionExpired] = useState(false);
   const sourceDisclosure = useSourceDisclosure();
   const [diagnosticsInfo, setDiagnosticsInfo] = useState<DiagnosticsInfo | null>(null);
+  const lastRunIncludedBmz = useRef(false);
   const [syncFilter, setSyncFilter] = useState<ClientFilter>("all");
   const [profileChange, setProfileChange] = useState<{
     oldUuid: string;
@@ -147,17 +148,19 @@ export default function App() {
     }
   }, [configLanguage]);
 
-  // Rust persists the BMZ profile UUID / checkpoints at the end of a run; pull them so a later
-  // auto-save never overwrites them with stale values.
+  // Rust persists the BMZ profile UUID at the end of a run that included BMZ; pull it so a later
+  // auto-save never overwrites it with a stale value. LR2/Beatoraja-only runs keep production behaviour (no reload).
   useEffect(() => {
     if (sync.state === "finished" || sync.state === "error" || sync.state === "cancelled") {
-      void reload();
+      if (lastRunIncludedBmz.current) void reload();
+      lastRunIncludedBmz.current = false;
     }
   }, [sync.state, reload]);
 
   const handleStartSync = useCallback(
     async (filter: ClientFilter, fullSync: boolean, confirmProfile = false) => {
       if (!config) return;
+      lastRunIncludedBmz.current = bmzReady && (filter === "all" || filter === "bmz");
       try {
         await sync.start(buildSyncRequest(filter, fullSync, confirmProfile));
         setStubMessage(null);
@@ -177,7 +180,7 @@ export default function App() {
         });
       }
     },
-    [config, sync, toast, t],
+    [config, sync, toast, t, bmzReady],
   );
 
   const handleLogin = useCallback(async () => {

@@ -15,6 +15,48 @@ from app.core.database import get_db
 from app.main import app
 from app.models.base import Base
 
+
+@pytest.fixture(autouse=True)
+def isolate_postgres_recalc_from_legacy_sqlite_fixtures(request, monkeypatch):
+    """Keep score-specific SQLite fixtures separate from PostgreSQL generation tests."""
+    sqlite_modules = {"test_bmz_support.py", "test_sync_goal_achievement.py"}
+    if request.path.name not in sqlite_modules:
+        return
+    from app.routers import sync
+
+    dirty_users = set()
+
+    async def mark_dirty(_db, user_id, *_args, **_kwargs):
+        dirty_users.add(user_id)
+
+    async def finalize(_db, user_id):
+        pending = user_id in dirty_users
+        dirty_users.discard(user_id)
+        return pending
+
+    async def mark_scope(scope, _db, user_id):
+        # The scope query is PostgreSQL-specific; real scope is covered on PostgreSQL.
+        if scope.changed:
+            dirty_users.add(user_id)
+
+    monkeypatch.setattr(sync, "mark_dirty", mark_dirty)
+    monkeypatch.setattr(sync, "finalize", finalize)
+    monkeypatch.setattr(sync._RankingScope, "mark", mark_scope)
+
+
+@pytest.fixture(autouse=True)
+def apply_content_revisions_only_on_postgresql(monkeypatch):
+    """Legacy SQLite fixtures lack revision rows; PostgreSQL sessions apply them for real."""
+    from app.services import ranking_content
+
+    real_apply = ranking_content.apply_content_revisions
+
+    def apply(session, pending):
+        if session.get_bind().dialect.name == "postgresql":
+            real_apply(session, pending)
+
+    monkeypatch.setattr(ranking_content, "_apply_impl", apply)
+
 # Use an in-memory SQLite database for tests (or a test PostgreSQL URL)
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
 

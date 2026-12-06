@@ -29,7 +29,6 @@ from app.models.course import Course
 from app.models.goal import UserGoal
 from app.models.score import UserScore
 from app.services.ranking_calculator import RANK_ORDER
-from app.utils.client_types import eligible_score
 from app.utils.course_hashes import course_hash_key, match_course_hash_key
 
 # Position lookup for RANK_ORDER; a rank not in this table (or None) is
@@ -112,7 +111,7 @@ async def _baseline_rows(db, user_id, client_type, condition):
         select(UserScore.id, UserScore.clear_type, UserScore.min_bp, UserScore.rank, UserScore.rate)
         .where(
             UserScore.user_id == user_id, UserScore.client_type == client_type,
-            eligible_score(UserScore), condition,
+            condition,
         ),
     )
     return result.all()

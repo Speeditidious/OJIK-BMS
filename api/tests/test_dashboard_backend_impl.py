@@ -1,6 +1,5 @@
 """Regression tests for dashboard backend range handling and source-client aggregation."""
 
-import asyncio
 import tomllib
 import uuid
 from datetime import UTC, date, datetime, timedelta
@@ -1052,17 +1051,15 @@ async def test_aggregated_rating_update_rows_return_pending_without_legacy_fallb
     target_user = SimpleNamespace(id=uuid.uuid4(), first_synced_at={})
     table_cfg = _make_rating_table()
 
-    async def fake_has_fresh(_user_id, _table_ids, _db):
-        return False
+    async def status(*_args):
+        return False, True, 0
 
-    async def forbidden_legacy(**_kwargs):
-        raise AssertionError("stale overview must not run legacy rating-update sweep")
+    async def snapshot(*_args):
+        return {"dates": [], "pending": True, "generation_identity": 0}
 
-    monkeypatch.setattr("app.routers.analysis.has_fresh_user_rating_derived_data", fake_has_fresh)
-    async def no_bmz_imports(*_args):
-        return False
-    monkeypatch.setattr("app.routers.analysis.has_bmz_scores", no_bmz_imports)
-    monkeypatch.setattr("app.routers.analysis.compute_rating_updates_aggregated", forbidden_legacy)
+    monkeypatch.setattr("app.routers.analysis.get_ranking_config", lambda: SimpleNamespace(tables=[table_cfg]))
+    monkeypatch.setattr("app.routers.analysis._read_published_aggregate", snapshot)
+    monkeypatch.setattr("app.routers.analysis._published_aggregate_status", status)
 
     rows, pending = await _fetch_aggregated_rating_update_rows(
         target_user=target_user,
@@ -1086,29 +1083,27 @@ async def test_rating_update_status_returns_stored_rows_when_ready(monkeypatch):
     async def fake_resolve_target_user(_user_id, _current_user, _db):
         return target_user
 
-    async def fake_has_fresh(_user_id, table_ids, _db):
-        assert table_ids == [table_cfg.table_id]
-        return True
-
-    async def fake_fetch(_user_id, from_date, to_date, _db):
+    # State and stored rows are read by one statement (one snapshot); see the PG
+    # concurrency regression in test_recalc_generation_pg.py.
+    async def fake_snapshot(_user_id, from_date, to_date, _db):
         assert from_date == date(2026, 4, 1)
         assert to_date == date(2026, 4, 30)
-        return stored_rows
+        state = SimpleNamespace(legacy=False, requested_version=3, applied_version=3, published_version=2)
+        return state, stored_rows
 
     monkeypatch.setattr("app.routers.analysis._resolve_target_user", fake_resolve_target_user)
     monkeypatch.setattr("app.routers.analysis.get_ranking_config", lambda: SimpleNamespace(tables=[table_cfg]))
-    monkeypatch.setattr("app.routers.analysis.has_fresh_user_rating_derived_data", fake_has_fresh)
-    monkeypatch.setattr("app.routers.analysis.fetch_user_rating_update_daily", fake_fetch)
+    monkeypatch.setattr("app.routers.analysis._read_status_snapshot", fake_snapshot)
 
     response = await get_rating_update_status(
         from_=date(2026, 4, 1),
         to=date(2026, 4, 30),
         user_id=user_id,
         current_user=None,
-        db=object(),
+        db=SimpleNamespace(),
     )
 
-    assert response == {"pending": False, "data": stored_rows}
+    assert response == {"pending": False, "data": stored_rows, "generation_identity": 3, "published_version": 2}
 
 
 def test_resolve_rating_update_window_rejects_multiple_modes():
@@ -1394,16 +1389,27 @@ def test_build_fumen_aggregate_uses_best_state_row_options():
 @pytest.mark.asyncio
 async def test_get_ranking_history_accepts_730_day_range(monkeypatch):
     current_user = User(id=uuid.uuid4(), username="tester", is_active=True)
-    table_cfg = SimpleNamespace(slug="test-table")
-    config = SimpleNamespace(get_table_by_slug=lambda slug: table_cfg if slug == "test-table" else None)
+    table_cfg = SimpleNamespace(slug="test-table", table_id=uuid.uuid4(), max_level=10)
+    config = SimpleNamespace(exp_level_step=100, get_table_by_slug=lambda slug: table_cfg if slug == "test-table" else None)
 
     monkeypatch.setattr("app.routers.rankings._get_config_or_503", lambda: config)
 
-    async def fake_compute_ranking_history_for_user(_user_id, _table_cfg, _config, from_, to, _db):
+    async def fake_compute_ranking_history_for_user(_user_id, _table_id, from_, to, _step, _max_level, _db):
         return [SimpleNamespace(date=from_, exp=10.0, exp_level=1, rating=20.0, rating_norm=0.5)]
 
+    async def published(*_args):
+        return True, False, 1
+
+    async def snapshot(user_id, table_cfg, config, from_date, to_date, db):
+        points = await fake_compute_ranking_history_for_user(
+            user_id, table_cfg.table_id, from_date, to_date, config.exp_level_step, table_cfg.max_level, db,
+        )
+        return points, False, 1
+
+    monkeypatch.setattr("app.routers.rankings._published_history_status", published)
+    monkeypatch.setattr("app.routers.rankings._read_published_history", snapshot)
     monkeypatch.setattr(
-        "app.services.ranking_calculator.compute_ranking_history_for_user",
+        "app.routers.rankings.fetch_user_table_rating_history_points",
         fake_compute_ranking_history_for_user,
     )
 
@@ -1431,13 +1437,13 @@ async def test_get_ranking_history_trims_leading_zero_points_but_keeps_pre_sync_
         is_active=True,
         first_synced_at={"lr2": "2026-04-27T09:00:00+00:00"},
     )
-    table_cfg = SimpleNamespace(slug="test-table")
-    config = SimpleNamespace(get_table_by_slug=lambda slug: table_cfg if slug == "test-table" else None)
+    table_cfg = SimpleNamespace(slug="test-table", table_id=uuid.uuid4(), max_level=10)
+    config = SimpleNamespace(exp_level_step=100, get_table_by_slug=lambda slug: table_cfg if slug == "test-table" else None)
     seen_from: date | None = None
 
     monkeypatch.setattr("app.routers.rankings._get_config_or_503", lambda: config)
 
-    async def fake_compute_ranking_history_for_user(_user_id, _table_cfg, _config, from_, _to, _db):
+    async def fake_compute_ranking_history_for_user(_user_id, _table_id, from_, _to, _step, _max_level, _db):
         nonlocal seen_from
         seen_from = from_
         return [
@@ -1446,8 +1452,19 @@ async def test_get_ranking_history_trims_leading_zero_points_but_keeps_pre_sync_
             SimpleNamespace(date=date(2026, 4, 27), exp=15000.0, exp_level=12, rating=15000.0, rating_norm=15.0),
         ]
 
+    async def published(*_args):
+        return True, False, 1
+
+    async def snapshot(user_id, table_cfg, config, from_date, to_date, db):
+        points = await fake_compute_ranking_history_for_user(
+            user_id, table_cfg.table_id, from_date, to_date, config.exp_level_step, table_cfg.max_level, db,
+        )
+        return points, False, 1
+
+    monkeypatch.setattr("app.routers.rankings._published_history_status", published)
+    monkeypatch.setattr("app.routers.rankings._read_published_history", snapshot)
     monkeypatch.setattr(
-        "app.services.ranking_calculator.compute_ranking_history_for_user",
+        "app.routers.rankings.fetch_user_table_rating_history_points",
         fake_compute_ranking_history_for_user,
     )
 
@@ -1474,16 +1491,27 @@ async def test_get_ranking_history_returns_empty_when_range_has_only_zero_points
         is_active=True,
         first_synced_at={"lr2": "2026-04-27T09:00:00+00:00"},
     )
-    table_cfg = SimpleNamespace(slug="test-table")
-    config = SimpleNamespace(get_table_by_slug=lambda slug: table_cfg if slug == "test-table" else None)
+    table_cfg = SimpleNamespace(slug="test-table", table_id=uuid.uuid4(), max_level=10)
+    config = SimpleNamespace(exp_level_step=100, get_table_by_slug=lambda slug: table_cfg if slug == "test-table" else None)
 
     monkeypatch.setattr("app.routers.rankings._get_config_or_503", lambda: config)
 
-    async def fake_compute_ranking_history_for_user(_user_id, _table_cfg, _config, from_, _to, _db):
+    async def fake_compute_ranking_history_for_user(_user_id, _table_id, from_, _to, _step, _max_level, _db):
         return [SimpleNamespace(date=from_, exp=0.0, exp_level=0, rating=0.0, rating_norm=0.0)]
 
+    async def published(*_args):
+        return True, False, 1
+
+    async def snapshot(user_id, table_cfg, config, from_date, to_date, db):
+        points = await fake_compute_ranking_history_for_user(
+            user_id, table_cfg.table_id, from_date, to_date, config.exp_level_step, table_cfg.max_level, db,
+        )
+        return points, False, 1
+
+    monkeypatch.setattr("app.routers.rankings._published_history_status", published)
+    monkeypatch.setattr("app.routers.rankings._read_published_history", snapshot)
     monkeypatch.setattr(
-        "app.services.ranking_calculator.compute_ranking_history_for_user",
+        "app.routers.rankings.fetch_user_table_rating_history_points",
         fake_compute_ranking_history_for_user,
     )
 
@@ -1521,196 +1549,6 @@ async def test_get_ranking_history_rejects_731_day_range(monkeypatch):
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == "Date range too large (max 730 days)"
-
-
-@pytest.mark.asyncio
-async def test_get_ranking_history_rebuilds_stale_derived_data_before_fetch(monkeypatch):
-    current_user = User(id=uuid.uuid4(), username="tester", is_active=True)
-    table_cfg = _make_rating_table()
-    config = SimpleNamespace(
-        exp_level_step=100.0,
-        get_table_by_slug=lambda slug: table_cfg if slug == table_cfg.slug else None,
-    )
-    db = _HistorySession()
-    state = {"fresh": False}
-    recalc_calls = 0
-    fetch_calls = 0
-
-    monkeypatch.setattr("app.routers.rankings._get_config_or_503", lambda: config)
-    monkeypatch.setattr("app.routers.rankings._HISTORY_REBUILD_LOCKS", {})
-
-    async def fake_has_fresh(_user_id, _table_id, _db):
-        return state["fresh"]
-
-    async def fake_recalculate_user(_user_id, _config, _db):
-        nonlocal recalc_calls
-        recalc_calls += 1
-        state["fresh"] = True
-
-    async def fake_fetch(_user_id, _table_id, from_, _to, _step, _max_level, _db):
-        nonlocal fetch_calls
-        fetch_calls += 1
-        return [SimpleNamespace(date=from_, exp=10.0, exp_level=1, rating=20.0, rating_norm=0.5)]
-
-    async def fake_compute(*_args, **_kwargs):
-        raise AssertionError("fallback replay should not run when rebuild succeeds")
-
-    monkeypatch.setattr("app.routers.rankings.has_fresh_user_table_rating_derived_data", fake_has_fresh)
-    monkeypatch.setattr("app.services.ranking_calculator.recalculate_user", fake_recalculate_user)
-    monkeypatch.setattr("app.routers.rankings.fetch_user_table_rating_history_points", fake_fetch)
-    monkeypatch.setattr("app.services.ranking_calculator.compute_ranking_history_for_user", fake_compute)
-
-    result = await get_ranking_history(
-        table_slug=table_cfg.slug,
-        from_=date(2026, 4, 1),
-        to=date(2026, 4, 7),
-        user_id=None,
-        current_user=current_user,
-        db=db,
-    )
-
-    assert result["points"] == [
-        {
-            "date": "2026-04-01",
-            "exp": 10.0,
-            "exp_level": 1,
-            "rating": 20.0,
-            "rating_norm": 0.5,
-        }
-    ]
-    assert recalc_calls == 1
-    assert fetch_calls == 1
-    assert db.commit_calls == 1
-    assert db.rollback_calls == 0
-
-
-@pytest.mark.asyncio
-async def test_get_ranking_history_falls_back_after_rebuild_failure(monkeypatch):
-    current_user = User(id=uuid.uuid4(), username="tester", is_active=True)
-    table_cfg = _make_rating_table()
-    config = SimpleNamespace(
-        exp_level_step=100.0,
-        get_table_by_slug=lambda slug: table_cfg if slug == table_cfg.slug else None,
-    )
-    db = _HistorySession()
-    compute_calls = 0
-
-    monkeypatch.setattr("app.routers.rankings._get_config_or_503", lambda: config)
-    monkeypatch.setattr("app.routers.rankings._HISTORY_REBUILD_LOCKS", {})
-
-    async def fake_has_fresh(_user_id, _table_id, _db):
-        return False
-
-    async def fake_recalculate_user(_user_id, _config, _db):
-        raise RuntimeError("rebuild failed")
-
-    async def fake_compute(_user_id, _table_cfg, _config, from_, _to, _db):
-        nonlocal compute_calls
-        compute_calls += 1
-        return [SimpleNamespace(date=from_, exp=33.0, exp_level=2, rating=44.0, rating_norm=0.777)]
-
-    async def fake_fetch(*_args, **_kwargs):
-        raise AssertionError("checkpoint fetch should not run when rebuild fails")
-
-    monkeypatch.setattr("app.routers.rankings.has_fresh_user_table_rating_derived_data", fake_has_fresh)
-    monkeypatch.setattr("app.services.ranking_calculator.recalculate_user", fake_recalculate_user)
-    monkeypatch.setattr("app.services.ranking_calculator.compute_ranking_history_for_user", fake_compute)
-    monkeypatch.setattr("app.routers.rankings.fetch_user_table_rating_history_points", fake_fetch)
-
-    result = await get_ranking_history(
-        table_slug=table_cfg.slug,
-        from_=date(2026, 4, 1),
-        to=date(2026, 4, 7),
-        user_id=None,
-        current_user=current_user,
-        db=db,
-    )
-
-    assert result["points"] == [
-        {
-            "date": "2026-04-01",
-            "exp": 33.0,
-            "exp_level": 2,
-            "rating": 44.0,
-            "rating_norm": 0.777,
-        }
-    ]
-    assert compute_calls == 1
-    assert db.commit_calls == 0
-    assert db.rollback_calls == 1
-
-
-@pytest.mark.asyncio
-async def test_get_ranking_history_singleflights_concurrent_stale_rebuilds(monkeypatch):
-    current_user = User(id=uuid.uuid4(), username="tester", is_active=True)
-    table_cfg = _make_rating_table()
-    config = SimpleNamespace(
-        exp_level_step=100.0,
-        get_table_by_slug=lambda slug: table_cfg if slug == table_cfg.slug else None,
-    )
-    db = _HistorySession()
-    state = {"fresh": False}
-    recalc_calls = 0
-    fetch_calls = 0
-    started = asyncio.Event()
-    release = asyncio.Event()
-
-    monkeypatch.setattr("app.routers.rankings._get_config_or_503", lambda: config)
-    monkeypatch.setattr("app.routers.rankings._HISTORY_REBUILD_LOCKS", {})
-
-    async def fake_has_fresh(_user_id, _table_id, _db):
-        return state["fresh"]
-
-    async def fake_recalculate_user(_user_id, _config, _db):
-        nonlocal recalc_calls
-        recalc_calls += 1
-        started.set()
-        await release.wait()
-        state["fresh"] = True
-
-    async def fake_fetch(_user_id, _table_id, from_, _to, _step, _max_level, _db):
-        nonlocal fetch_calls
-        fetch_calls += 1
-        return [SimpleNamespace(date=from_, exp=55.0, exp_level=3, rating=66.0, rating_norm=0.888)]
-
-    async def fake_compute(*_args, **_kwargs):
-        raise AssertionError("fallback replay should not run for successful singleflight rebuild")
-
-    monkeypatch.setattr("app.routers.rankings.has_fresh_user_table_rating_derived_data", fake_has_fresh)
-    monkeypatch.setattr("app.services.ranking_calculator.recalculate_user", fake_recalculate_user)
-    monkeypatch.setattr("app.routers.rankings.fetch_user_table_rating_history_points", fake_fetch)
-    monkeypatch.setattr("app.services.ranking_calculator.compute_ranking_history_for_user", fake_compute)
-
-    task1 = asyncio.create_task(
-        get_ranking_history(
-            table_slug=table_cfg.slug,
-            from_=date(2026, 4, 1),
-            to=date(2026, 4, 7),
-            user_id=None,
-            current_user=current_user,
-            db=db,
-        )
-    )
-    await started.wait()
-    task2 = asyncio.create_task(
-        get_ranking_history(
-            table_slug=table_cfg.slug,
-            from_=date(2026, 4, 1),
-            to=date(2026, 4, 7),
-            user_id=None,
-            current_user=current_user,
-            db=db,
-        )
-    )
-    await asyncio.sleep(0)
-    release.set()
-    result1, result2 = await asyncio.gather(task1, task2)
-
-    assert result1["points"] == result2["points"]
-    assert recalc_calls == 1
-    assert fetch_calls == 2
-    assert db.commit_calls == 1
-    assert db.rollback_calls == 0
 
 
 @pytest.mark.asyncio

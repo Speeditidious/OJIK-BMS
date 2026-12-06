@@ -143,28 +143,6 @@ export function firstSyncDatesFrom(map) {
   return { lr2: day(map.lr2), beatoraja: day(map.beatoraja), bmz: day(map.bmz) };
 }
 
-const BMZ_ARRANGEMENT_LABELS = {
-  Normal: "NORMAL",
-  Mirror: "MIRROR",
-  Random: "RANDOM",
-  RRandom: "R-RANDOM",
-  SRandom: "S-RANDOM",
-  Spiral: "SPIRAL",
-  HRandom: "H-RANDOM",
-  AllScratch: "ALL-SCRATCH",
-  RandomEx: "RANDOM-EX",
-  SRandomEx: "S-RANDOM-EX",
-  FRandom: "FRANDOM",
-  MFRandom: "MFRANDOM",
-};
-
-/** Arrangement label for BMZ score options (`options.arrange`), matching the server's labels. */
-export function bmzArrangementLabel(options) {
-  const arrange = options && typeof options === "object" ? options.arrange : null;
-  if (typeof arrange !== "string" || arrange === "") return null;
-  return BMZ_ARRANGEMENT_LABELS[arrange] ?? arrange.toUpperCase();
-}
-
 /**
  * Initial client for the rating calculator / goal editor. An incoming exact bmz_* rule wins;
  * otherwise the most recently synced of LR2/Beatoraja. A BMZ-only user (no LR2/Beatoraja sync,
@@ -186,14 +164,20 @@ export function resolveCalculatorClientType(lr2SyncedAt, beatorajaSyncedAt, fall
 }
 
 /**
- * Keep only the first-sync dates whose family is visible for the selected client filter
- * ("all" keeps everything; an exact bmz_* rule keeps only the BMZ date).
+ * First-sync dates for the calendar / recent-activity views.
+ * "all" keeps everything; an exact bmz_* rule keeps only the BMZ date; LR2 / Beatoraja views keep
+ * the pre-BMZ behaviour (both legacy dates, from the "all" summary) and never show BMZ.
  */
 export function visibleFirstSyncDates(clientType, dates) {
   if (!dates) return undefined;
+  const filter = clientType ?? "all";
   const out = {};
   for (const family of ["lr2", "beatoraja", "bmz"]) {
-    if (dates[family] && firstSyncFamilyVisible(clientType ?? "all", family)) out[family] = dates[family];
+    if (!dates[family]) continue;
+    const visible = isBmzClient(filter)
+      ? family === "bmz"
+      : filter === "all" || family !== "bmz";
+    if (visible) out[family] = dates[family];
   }
   return out;
 }

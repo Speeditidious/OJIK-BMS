@@ -34,15 +34,15 @@ from app.services.fumen_user_scores import (
     UserTagRead,
     fetch_user_score_map,
     fetch_user_tag_map,
+    score_matches_fumen,
 )
 from app.services.level_display_preferences import (
     resolve_non_regular_hidden_levels,
     resolve_visible_table_ids,
 )
-from app.services.score_row_detail import _BMZ_ARRANGEMENT_LABELS
+from app.services.ranking_content import record_fumen_tables, record_hash_tables
 from app.utils.client_types import (
     FUMEN_DETAIL_CLIENT_TYPES,
-    eligible_score,
     score_client_filter,
 )
 from app.utils.numeric_filter import numeric_clause, parse_length_to_ms
@@ -94,7 +94,7 @@ FumenSearchMode = Literal["basic", "regex"]
 
 _SCORE_FIELDS = frozenset({"clear", "bp", "rate", "rank", "score", "plays", "option", "env"})
 _AGG_SCORE_FIELDS = frozenset({"clear", "bp", "rate", "rank", "score", "plays"})
-_SCORE_SORT_FIELDS = frozenset({"clear", "bp", "rate", "rank", "score"})
+_SCORE_SORT_FIELDS = frozenset({"clear", "bp", "rate", "rank", "score", "personal_plays"})
 _TEXT_SEARCH_FIELDS = frozenset({"title_artist", "title", "artist"})
 
 
@@ -215,17 +215,17 @@ def _build_score_agg_subquery(user_id: _uuid.UUID) -> Any:
     )
     score_join_cond = and_(
         UserScore.user_id == user_id,
-        UserScore.fumen_id == Fumen.fumen_id,
-        eligible_score(UserScore),
+        score_matches_fumen(),
     )
+    linked = UserScore.fumen_id == Fumen.fumen_id
     return (
         select(
             Fumen.fumen_id.label("fumen_id"),
-            func.max(display_clear).label("best_clear_type"),
-            func.max(UserScore.exscore).label("best_exscore"),
-            func.min(UserScore.min_bp).label("best_min_bp"),
-            func.max(UserScore.rate).label("best_rate"),
-            func.max(rank_order).label("rank_order"),
+            func.max(display_clear).filter(linked).label("best_clear_type"),
+            func.max(UserScore.exscore).filter(linked).label("best_exscore"),
+            func.min(UserScore.min_bp).filter(linked).label("best_min_bp"),
+            func.max(UserScore.rate).filter(linked).label("best_rate"),
+            func.max(rank_order).filter(linked).label("rank_order"),
             func.max(UserScore.play_count).label("total_plays"),
         )
         .select_from(Fumen)
@@ -245,7 +245,6 @@ def _score_exists_cond(user_id: _uuid.UUID, cond: Any) -> Any:
         select(literal(1)).select_from(UserScore).where(
             UserScore.user_id == user_id,
             UserScore.fumen_id == Fumen.fumen_id,
-            eligible_score(UserScore),
             cond,
         )
     )
@@ -348,9 +347,6 @@ def _build_field_condition(
                 UserScore.client_type == "beatoraja",
                 sa.cast(UserScore.options["option"].astext, sa.Integer) == idx,
             ))
-        bmz_names = [name for name, label in _BMZ_ARRANGEMENT_LABELS.items() if label == arr_name]
-        if bmz_names:
-            sub_conds.append(and_(score_client_filter(UserScore.client_type, "bmz"), UserScore.options["arrange"].astext.in_(bmz_names)))
         if not sub_conds:
             return None
         return _score_exists_cond(user.id, or_(*sub_conds))
@@ -503,7 +499,7 @@ def _build_sort_cols(sort_by: str, sort_dir: str, score_agg: Any | None) -> list
             "bp": score_agg.c.best_min_bp,
             "rate": score_agg.c.best_rate,
             "rank": score_agg.c.rank_order,
-            "plays": score_agg.c.total_plays,
+            "personal_plays": score_agg.c.total_plays,
         }
         if sort_by in score_col_map:
             col = score_col_map[sort_by]
@@ -1204,6 +1200,13 @@ async def sync_fumen_details(
                     .values(**case_values)
                     .execution_options(synchronize_session=False)
                 )
+                if "sha256" in cols_key or "md5" in cols_key:
+                    # Hash supplementation changes canonical identity of table members.
+                    await record_hash_tables(
+                        db,
+                        sha256s=[vals.get("sha256") or (hv if hash_col is Fumen.sha256 else None) for hv, vals in hash_entries],
+                        md5s=[vals.get("md5") or (hv if hash_col is Fumen.md5 else None) for hv, vals in hash_entries],
+                    )
 
         enriched_count += len(entries)
 
@@ -1215,6 +1218,14 @@ async def sync_fumen_details(
     inserted_count = len(new_rows)
 
     await db.flush()
+    if new_rows or any("sha256" in columns or "md5" in columns for columns in update_groups):
+        from app.services.table_import import _backfill_user_scores_for_hashes
+
+        # Cached chart uploads cannot repair a deleted/recreated fumen on resend.
+        # Resolve the hashes touched by this metadata batch without moving score dates.
+        await _backfill_user_scores_for_hashes(
+            db, sha256s=set(all_sha256s), md5s=set(all_md5s),
+        )
     await db.commit()
 
     return FumenDetailSyncResponse(
@@ -1370,6 +1381,8 @@ async def supplement_fumen_hashes(
                     sa.text("UPDATE user_scores SET fumen_id = :canonical_id WHERE fumen_id = :duplicate_id"),
                     {"canonical_id": sha256_row.fumen_id, "duplicate_id": md5_only_row.fumen_id},
                 )
+                # Identity merge: force revisions of both fumens' tables before the cascade.
+                await record_fumen_tables(db, [sha256_row.fumen_id, md5_only_row.fumen_id], force=True)
                 await db.execute(
                     sa.delete(Fumen).where(Fumen.fumen_id == md5_only_row.fumen_id)
                 )
@@ -1394,6 +1407,7 @@ async def supplement_fumen_hashes(
                 .values(sha256=case_expr)
                 .execution_options(synchronize_session=False)
             )
+            await record_hash_tables(db, md5s=md5s_to_update)
             supplemented += len(md5s_to_update)
             newly_supplemented_md5s.update(md5s_to_update)
 
@@ -1420,6 +1434,7 @@ async def supplement_fumen_hashes(
             .values(md5=case_expr)
             .execution_options(synchronize_session=False)
         )
+        await record_hash_tables(db, sha256s=sha256s_needing_md5)
         supplemented += len(sha256s_needing_md5)
         newly_supplemented_md5s.update(
             sha256_to_md5[s] for s in sha256s_needing_md5 if s in sha256_to_md5

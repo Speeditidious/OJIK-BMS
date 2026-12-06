@@ -136,6 +136,8 @@ interface RatingChangeTabContentProps {
   /** Called when user changes metric. Required when `metric` prop is provided. */
   onMetricChange?: (metric: RatingHistoryMetric) => void;
   enabled?: boolean;
+  /** The stored per-table counts are not final yet. */
+  countsPending?: boolean;
 }
 
 export function RatingChangeTabContent({
@@ -149,6 +151,7 @@ export function RatingChangeTabContent({
   metric: metricProp,
   onMetricChange,
   enabled = true,
+  countsPending = false,
 }: RatingChangeTabContentProps) {
   const { t } = useTranslation();
   const [metricLocal, setMetricLocal] = useState<RatingHistoryMetric>("rating");
@@ -198,7 +201,8 @@ export function RatingChangeTabContent({
   const hasUpdatesElsewhere = aggregatedTables.length > 0 && currentTableCount === 0;
   const previousSnapshot = breakdown.data?.previous ?? null;
   const currentSnapshot = breakdown.data?.current ?? (
-    myRank.data
+    // A pending / unbuilt rank carries no final values, so never show its zeros.
+    myRank.data && myRank.data.status !== "pending"
       ? {
           exp: myRank.data.exp,
           exp_level: myRank.data.exp_level,
@@ -275,7 +279,9 @@ export function RatingChangeTabContent({
               )}
             >
               <span>{table.display_name}</span>
-              <span className="tabular-nums font-semibold opacity-90">{table.count}</span>
+              <span className="tabular-nums font-semibold opacity-90">
+                {countsPending && !table.count ? "…" : table.count}
+              </span>
               {breakdown.isFetching && table.table_slug === resolvedTableSlug && (
                 <span className="text-caption text-muted-foreground">{t("common.status.loading")}</span>
               )}
@@ -342,7 +348,7 @@ export function RatingChangeTabContent({
 
         {breakdown.isLoading && !breakdown.data ? (
           <div className="h-64 animate-pulse rounded-lg bg-secondary/40" />
-        ) : breakdown.error ? (
+        ) : breakdown.error && !breakdown.data ? (
           <div className="rounded-lg border border-dashed border-border px-6 py-10 text-center text-body text-muted-foreground">
             {t("common.states.loadFailed")}
           </div>

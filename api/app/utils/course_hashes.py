@@ -27,7 +27,10 @@ def course_hash_key(course: Any, client_type: str) -> str | None:
 def match_course_hash_key(stored_hash, key: str, client_type: str):
     """Match an ordered key against a score hash or a SQL score hash column."""
     if client_type == "lr2":
-        return stored_hash.endswith(key)
+        if isinstance(stored_hash, str):
+            return stored_hash.endswith(key)
+        # Match the key literally in SQL, like the in-memory check.
+        return stored_hash.endswith(key, autoescape=True)
     return stored_hash == key
 
 

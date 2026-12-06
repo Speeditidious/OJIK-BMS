@@ -88,7 +88,7 @@ export function StatsGrid({
   onBmzRuleSelect,
 }: StatsGridProps) {
   const { t } = useTranslation();
-  const { data, isLoading, isError } = usePlaySummary(clientType, userId);
+  const { data, isLoading } = usePlaySummary(clientType, userId);
 
   return (
     <div className="mb-8">
@@ -171,7 +171,7 @@ export function StatsGrid({
               </CardContent>
             </Card>
           ))
-        ) : isError || !data ? (
+        ) : !data ? (
           <div className="col-span-3 flex items-center justify-center h-24 text-body text-muted-foreground">
             {t("common.states.loadFailed")}
           </div>
@@ -202,6 +202,13 @@ export function StatsGrid({
         )}
       </div>
       </TooltipProvider>
+
+      {/* BMZ player stats are shared by all rules, so say so next to the totals. */}
+      {isBmzRule(clientType) && data && (
+        <p className="mt-2 text-label text-muted-foreground">
+          {t("dashboard.stats.bmzStatsRuleAgnostic")}
+        </p>
+      )}
     </div>
   );
 }

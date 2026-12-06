@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
+import sqlalchemy as sa
 
 from app.models.score import UserScore
 from app.routers import analysis, goals
@@ -44,7 +45,6 @@ async def test_dan_rejects_unknown_stage_then_matches_complete_order(db_session)
 @pytest.mark.asyncio
 async def test_sha_only_course_is_recognized_and_reports_four_stages(db_session, monkeypatch):
     from app.models.difficulty_table import DifficultyTable
-    from tests.test_bmz_parity import _untyped_table
 
     sha = [letter * 64 for letter in "abcd"]
     course = await _add_course(db_session, sha256_list=sha)
@@ -70,6 +70,12 @@ async def test_sha_only_course_is_recognized_and_reports_four_stages(db_session,
     monkeypatch.setattr(goals, "_resolve_default_client_type", default_client)
     response = await goals.list_target_courses(current_user=user, db=db_session)
     assert [(row["chart_count"], row["clear_type"]) for row in response["courses"]] == [(4, 5)]
+
+
+async def _untyped_table(db, model):
+    """Create a SQLite stand-in for a model whose DDL is PostgreSQL-only."""
+    columns = ", ".join(f'"{column.name}"' for column in model.__table__.columns)
+    await db.execute(sa.text(f"CREATE TABLE {model.__tablename__} ({columns})"))
 
 
 async def _activity(db, user):

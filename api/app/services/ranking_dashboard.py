@@ -27,13 +27,7 @@ from app.services.ranking_calculator import (
     standardize_rating,
 )
 from app.services.ranking_config import TableRankingConfig
-from app.utils.bmz_events import expand_bmz_history_rows
-from app.utils.client_types import (
-    is_bmz,
-    is_bmz_imported_event,
-    score_eligibility_sql,
-    stats_client_type,
-)
+from app.utils.client_types import is_bmz, stats_client_type
 from app.utils.score_rank import max_minus_score
 from app.utils.text_normalization import loose_text_matches
 
@@ -433,7 +427,7 @@ async def _query_per_client_bests(
     canonical fumen key.
     """
     result = await db.execute(
-        text(f"""
+        text("""
             WITH target_fumens AS (
                 SELECT f.fumen_id, f.sha256, f.md5
                 FROM fumen_table_entries fte
@@ -446,12 +440,10 @@ async def _query_per_client_bests(
                        ROW_NUMBER() OVER (
                            PARTITION BY us.fumen_id, us.client_type
                            ORDER BY COALESCE(us.recorded_at, us.synced_at) DESC NULLS LAST,
-                                    COALESCE((us.options->>'bmz_event_order')::bigint, 0) DESC,
                                     us.synced_at DESC
                        ) AS rn
                 FROM user_scores us
                 WHERE us.user_id = :user_id
-                  AND ({score_eligibility_sql()})
                   AND us.fumen_id IN (SELECT fumen_id FROM target_fumens)
             ),
             joined AS (
@@ -530,15 +522,14 @@ async def _query_best_state_times(
             JOIN users u ON u.id = us.user_id
             JOIN target_fumens tf ON us.fumen_id = tf.fumen_id
             WHERE us.user_id = :user_id
-                  AND ({score_eligibility_sql()})
               AND us.fumen_hash_others IS NULL
-            ORDER BY effective_ts ASC NULLS LAST, COALESCE((us.options->>'bmz_event_order')::bigint, 0), us.id
+            ORDER BY effective_ts ASC NULLS LAST, us.id
         """),
         {"table_id": str(table_id), "user_id": str(user_id)},
     )
 
     history_by_key: dict[tuple[str | None, str | None], list[dict[str, Any]]] = {}
-    for row in expand_bmz_history_rows([dict(row) for row in result.mappings().all()]):
+    for row in [dict(row) for row in result.mappings().all()]:
         key = _canonical_key(row["fumen_sha256"], row["fumen_md5"], sha256_to_md5, md5_to_sha256)
         if key not in score_by_key:
             key = (row["tf_sha256"], row["tf_md5"])
@@ -906,21 +897,6 @@ async def _query_table_score_history(
     until_date: date,
     include_metadata: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Return `(targets, score_rows)` ordered for the rating-update sweep.
-
-    Every state appears at the time it was known, up to ``until_date``.
-    """
-    targets, rows = await _fetch_table_score_rows(user_id, table_cfg, db, until_date, include_metadata)
-    return targets, expand_bmz_history_rows(rows, until_date)
-
-
-async def _fetch_table_score_rows(
-    user_id: uuid.UUID,
-    table_cfg: TableRankingConfig,
-    db: AsyncSession,
-    until_date: date,
-    include_metadata: bool = True,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return targets and the stored rows played up to ``until_date``."""
     target_fumen_params = inspect.signature(query_target_fumen_details).parameters
     if "include_metadata" in target_fumen_params:
@@ -932,7 +908,7 @@ async def _fetch_table_score_rows(
     else:
         target_fumens = await query_target_fumen_details(table_cfg.table_id, db)
     result = await db.execute(
-        text(f"""
+        text("""
             SELECT
                 us.id AS score_id,
                 us.fumen_id,
@@ -948,7 +924,6 @@ async def _fetch_table_score_rows(
                 COALESCE(us.recorded_at, us.synced_at) AS effective_ts
             FROM user_scores us
             WHERE us.user_id = :user_id
-                  AND ({score_eligibility_sql()})
               AND us.fumen_hash_others IS NULL
               AND COALESCE(us.recorded_at, us.synced_at)::date <= :until_date
               AND us.fumen_id IN (
@@ -956,7 +931,7 @@ async def _fetch_table_score_rows(
                   FROM fumen_table_entries fte
                   WHERE fte.table_id = :table_id
               )
-            ORDER BY effective_ts ASC NULLS LAST, COALESCE((us.options->>'bmz_event_order')::bigint, 0), us.id
+            ORDER BY effective_ts ASC NULLS LAST, us.id
         """),
         {
             "user_id": str(user_id),
@@ -995,12 +970,21 @@ def _canonical_key(
     return (None, None)
 
 
+def _heap_tiebreak(key: tuple[str | None, str | None]) -> tuple[tuple[int, str], ...]:
+    """Order equal-valued heap keys like plain tuples, with ``None`` before text.
+
+    Comparisons between two text parts, or between equal ``None`` parts, keep
+    their previous outcome; ``None`` versus text used to raise ``TypeError``.
+    """
+    return tuple((0, "") if part is None else (1, part) for part in key)
+
+
 def _promote_top_n(
     key: tuple[str | None, str | None],
     value: float,
     top_n: int,
     top_set: set[tuple[str | None, str | None]],
-    top_heap: list[tuple[float, tuple[str | None, str | None]]],
+    top_heap: list[tuple[float, tuple[tuple[int, str], ...], tuple[str | None, str | None]]],
     current_values: dict[tuple[str | None, str | None], float],
 ) -> None:
     """Maintain the current top-N membership using a lazy min-heap."""
@@ -1009,7 +993,7 @@ def _promote_top_n(
 
     def pop_invalid() -> tuple[float, tuple[str | None, str | None]] | None:
         while top_heap:
-            heap_value, heap_key = top_heap[0]
+            heap_value, _tiebreak, heap_key = top_heap[0]
             current_value = current_values.get(heap_key, 0.0)
             if heap_key not in top_set or abs(heap_value - current_value) > 1e-9:
                 heapq.heappop(top_heap)
@@ -1017,22 +1001,23 @@ def _promote_top_n(
             return (heap_value, heap_key)
         return None
 
+    entry = (value, _heap_tiebreak(key), key)
     if key in top_set:
-        heapq.heappush(top_heap, (value, key))
+        heapq.heappush(top_heap, entry)
         return
 
     if len(top_set) < top_n:
         top_set.add(key)
-        heapq.heappush(top_heap, (value, key))
+        heapq.heappush(top_heap, entry)
         return
 
     smallest = pop_invalid()
     if smallest is None or value > smallest[0]:
         if smallest is not None:
-            _popped_value, popped_key = heapq.heappop(top_heap)
+            _popped_value, _popped_tiebreak, popped_key = heapq.heappop(top_heap)
             top_set.discard(popped_key)
         top_set.add(key)
-        heapq.heappush(top_heap, (value, key))
+        heapq.heappush(top_heap, entry)
 
 
 def _build_rating_update_detail_entry(
@@ -1142,18 +1127,6 @@ def _rating_order_key(
     )
 
 
-def _is_top_rating_key(key, current_values, targets_by_key, top_n: int) -> bool:
-    """Test current Top-N membership using the same title/hash tie order as displays."""
-    if top_n <= 0 or key not in targets_by_key or current_values.get(key, 0.0) <= 0:
-        return False
-    candidate_order = _rating_order_key(key, current_values, targets_by_key)
-    ahead = 0
-    for other, value in current_values.items():
-        if value > 0 and other in targets_by_key and _rating_order_key(other, current_values, targets_by_key) < candidate_order:
-            ahead += 1
-            if ahead >= top_n:
-                return False
-    return True
 
 
 def _ordered_top_keys_from_values(
@@ -1312,7 +1285,6 @@ async def _compute_rating_update_sweep(
         )
     else:
         targets, history_rows = await _query_table_score_history(user_id, table_cfg, db, end_date)
-    has_imported_events = any(is_bmz_imported_event(row.get("client_type"), row.get("options")) for row in history_rows)
     sha256_to_md5, md5_to_sha256 = _canonical_key_maps(targets)
     targets_by_key = {
         _canonical_key(target["sha256"], target["md5"], sha256_to_md5, md5_to_sha256): target
@@ -1322,7 +1294,7 @@ async def _compute_rating_update_sweep(
     best_scores: dict[tuple[str | None, str | None], BestScore] = {}
     current_values: dict[tuple[str | None, str | None], float] = {}
     top_set: set[tuple[str | None, str | None]] = set()
-    top_heap: list[tuple[float, tuple[str | None, str | None]]] = []
+    top_heap: list[tuple[float, tuple[tuple[int, str], ...], tuple[str | None, str | None]]] = []
     counts_by_date: dict[str, int] = {}
     updated_keys_by_date: dict[str, set[tuple[str | None, str | None]]] = {}
     detail_entries: list[dict[str, Any]] = []
@@ -1353,8 +1325,6 @@ async def _compute_rating_update_sweep(
         previous_top_keys_snapshot = _top_keys_from_values(
             previous_values_snapshot, targets_by_key, table_cfg.top_n,
         )
-        native_updated_keys = set()
-        imported_updated_keys = set()
         excluded_updated_keys = set()
         included_updated_keys = set()
 
@@ -1380,12 +1350,8 @@ async def _compute_rating_update_sweep(
                 if abs(current_values.get(canonical, 0.0) - previous_value) > 1e-9:
                     if rating_update_is_excluded(row, current_date, excluded_dates):
                         excluded_updated_keys.add(canonical)
-                    elif not is_bmz_imported_event(row.get("client_type"), row.get("options")):
+                    else:
                         included_updated_keys.add(canonical)
-                    if is_bmz_imported_event(row.get("client_type"), row.get("options")):
-                        imported_updated_keys.add(canonical)
-                    elif has_imported_events and _is_top_rating_key(canonical, current_values, targets_by_key, table_cfg.top_n):
-                        native_updated_keys.add(canonical)
             row_index += 1
 
         current_top_keys = _top_keys_from_values(current_values, targets_by_key, table_cfg.top_n)
@@ -1395,7 +1361,6 @@ async def _compute_rating_update_sweep(
             previous_top_keys_snapshot,
             current_top_keys,
         )
-        updated_top_keys -= imported_updated_keys - native_updated_keys
         updated_top_keys -= excluded_updated_keys - included_updated_keys
         date_key = current_date.isoformat()
         counts_by_date[date_key] = len(updated_top_keys)

@@ -451,6 +451,7 @@ export const resources = {
           playersTooltip: "이 차분을 플레이한 유저 수",
           totalPlays: "플레이",
           totalPlaysTooltip: "총 플레이 횟수 (모든 유저 합산)",
+          personalPlays: "내 플레이",
         },
         rowDetail: { myPlays: "{{count}}회 플레이" },
         popular: {
@@ -786,6 +787,7 @@ export const resources = {
           newPlays: "신규 {{count}}건",
           ratingUpdates: "레이팅 갱신 {{count}}건",
           ratingUpdatesPending: "레이팅 갱신 계산중...",
+          ratingUpdatesDelayed: "레이팅 갱신 계산이 지연되고 있습니다. 자동으로 다시 확인합니다.",
           goalsAchieved: "목표 달성 {{count}}건",
           scoreUpdates: "갱신 {{count}}건",
           courseClear: "코스 클리어 {{count}}회",
@@ -1685,6 +1687,7 @@ export const resources = {
           playersTooltip: "Number of users who have played this chart",
           totalPlays: "Plays",
           totalPlaysTooltip: "Total play count across all users",
+          personalPlays: "My plays",
         },
         rowDetail: { myPlays: "{{count}} plays" },
         popular: {
@@ -2020,6 +2023,7 @@ export const resources = {
           newPlays: "{{count}} new",
           ratingUpdates: "{{count}} rating updates",
           ratingUpdatesPending: "Calculating rating updates...",
+          ratingUpdatesDelayed: "Rating update calculation is delayed. Checking again automatically.",
           goalsAchieved: "{{count}} goals achieved",
           scoreUpdates: "{{count}} updates",
           courseClear: "{{count}} course clears",
@@ -2919,6 +2923,7 @@ export const resources = {
           playersTooltip: "この譜面をプレイしたユーザー数",
           totalPlays: "プレイ",
           totalPlaysTooltip: "全ユーザーの合計プレイ回数",
+          personalPlays: "自分のプレイ",
         },
         rowDetail: { myPlays: "{{count}}回プレイ" },
         popular: {
@@ -3254,6 +3259,7 @@ export const resources = {
           newPlays: "新規 {{count}}件",
           ratingUpdates: "レーティング更新 {{count}}件",
           ratingUpdatesPending: "レーティング更新を計算中...",
+          ratingUpdatesDelayed: "レーティング更新の計算が遅れています。自動的に再確認します。",
           goalsAchieved: "目標達成 {{count}}件",
           scoreUpdates: "更新 {{count}}件",
           courseClear: "コースクリア {{count}}回",

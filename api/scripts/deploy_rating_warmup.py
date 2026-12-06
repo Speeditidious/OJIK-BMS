@@ -17,11 +17,19 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import AsyncSessionLocal
-from app.services.ranking_calculator import recalculate_user
+from app.core.database import AsyncSessionLocal, engine
 from app.services.ranking_config import init_ranking_config
+from app.services.recalc_generation import calculate_and_publish, request_full
 
 logger = logging.getLogger(__name__)
+
+
+async def recalculate_user(user_id, config, db) -> None:
+    """Request and publish a full warmup using the shared publisher lock."""
+    await request_full(db, user_id)
+    await db.commit()
+    if not await calculate_and_publish(engine, user_id, config):
+        raise RuntimeError("Ranking calculation is already pending or its input changed")
 
 
 async def select_recent_active_user_ids(

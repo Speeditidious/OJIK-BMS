@@ -1,7 +1,7 @@
 
 from pathlib import Path
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Resolves to api/uploads/ in all environments.
@@ -20,6 +20,10 @@ class Settings(BaseSettings):
     # Database
     DATABASE_URL: str = "postgresql+asyncpg://user:password@localhost:5432/dbname"
     REDIS_URL: str = "redis://localhost:6379/0"
+    SYNC_CACHE_VERSION: int = Field(default=1, ge=0)
+    # Server switch for client fingerprint filtering; false restores full play-data uploads.
+    SYNC_FINGERPRINT_ENABLED: bool = True
+    RESPONSE_CACHE_MAX_BYTES: int = Field(default=32 * 1024 * 1024, ge=0)
 
     # Security
     SECRET_KEY: str = "change-this-to-a-random-secret-key"
