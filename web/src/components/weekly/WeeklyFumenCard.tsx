@@ -12,7 +12,7 @@ import { DecoratedUsername } from "@/components/ranking/DecoratedUsername";
 import { resolveAvatarUrl } from "@/lib/avatar";
 import { formatRatePercent } from "@/lib/rate-format";
 import { clearTextColored } from "@/components/dashboard/RecentActivity";
-import { CLEAR_ROW_CLASS } from "@/lib/fumen-table-utils";
+import { parseArrangement, ARRANGEMENT_KANJI, CLEAR_ROW_CLASS } from "@/lib/fumen-table-utils";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { formatTableLevelForDisplay } from "@/lib/table-level-display";
 import type { PlayerRecord, WeeklyFumenItem } from "@/lib/weekly-types";
@@ -35,12 +35,14 @@ const WEEKLY_RECORD_COLGROUP = [
   60,
   64,
   60,
+  68,
   32,
 ] as const;
 
 // Weekly rows merge per-field bests across clients, so no single client_type/options applies.
 // The Beatoraja label set is a superset of LR2's (LR2 never emits ASSIST/EXHARD), so it is safe for merged lamps.
-// Per-client arrangement/option is shown in the expanded FumenRowDetail instead.
+// OPTION follows the record holding the best EX score (client_type/options come from that row);
+// per-client arrangements are shown in the expanded FumenRowDetail.
 const WEEKLY_LAMP_LABEL_CLIENT = "beatoraja";
 
 type WeeklyRecordSortKey = "clear" | "bp" | "rate" | "score" | "plays";
@@ -71,7 +73,7 @@ function WeeklyRecordHeader({
 }) {
   const { t } = useTranslation();
   const columns: Array<{
-    key: "clear" | "bp" | "rate" | "rank" | "score" | "plays";
+    key: "clear" | "bp" | "rate" | "rank" | "score" | "plays" | "option";
     sortKey?: WeeklyRecordSortKey;
   }> = [
     { key: "clear", sortKey: "clear" },
@@ -80,6 +82,7 @@ function WeeklyRecordHeader({
     { key: "rank" },
     { key: "score", sortKey: "score" },
     { key: "plays", sortKey: "plays" },
+    { key: "option" },
   ];
 
   const sortIcon = (key: WeeklyRecordSortKey) => {
@@ -297,11 +300,11 @@ export function WeeklyFumenCard({ weeklyId, item, myUserId }: Props) {
                 <tbody>
                   {isLoading && pages.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="px-3 py-2 text-xs text-muted-foreground">{t("common.status.loading")}</td>
+                      <td colSpan={9} className="px-3 py-2 text-xs text-muted-foreground">{t("common.status.loading")}</td>
                     </tr>
                   ) : pages.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="px-3 py-2 text-xs text-muted-foreground">{t("weekly.noRecords")}</td>
+                      <td colSpan={9} className="px-3 py-2 text-xs text-muted-foreground">{t("weekly.noRecords")}</td>
                     </tr>
                   ) : (
                     pages.map((record) => (
@@ -348,6 +351,8 @@ interface RecordRowProps {
 
 function RecordRow({ record, isMe, isPinned, isDetailExpanded, onToggleDetail, fumenId }: RecordRowProps) {
   const { t } = useTranslation();
+  const arrangementName = parseArrangement(record.options ?? null, record.client_type ?? null);
+  const arrangementLabel = arrangementName ? (ARRANGEMENT_KANJI[arrangementName] ?? arrangementName) : null;
 
   const avatarContent = record.avatar_url ? (
     <AvatarImage
@@ -431,6 +436,11 @@ function RecordRow({ record, isMe, isPinned, isDetailExpanded, onToggleDetail, f
           {record.play_count ?? <span className="text-muted-foreground/40">—</span>}
         </td>
 
+        {/* OPTION — arrangement of the best EX score record */}
+        <td className="px-2 py-2 text-label align-middle">
+          {arrangementLabel ?? <span className="text-muted-foreground/40">—</span>}
+        </td>
+
         {/* Improvement icon (tooltip) */}
         <td className="pr-2 py-2 text-center w-6 align-middle">
           <Tooltip>
@@ -455,7 +465,7 @@ function RecordRow({ record, isMe, isPinned, isDetailExpanded, onToggleDetail, f
       {/* FumenRowDetail sub-row */}
       {isDetailExpanded && (
         <tr>
-          <td colSpan={8} className="p-0 border-b border-border/20">
+          <td colSpan={9} className="p-0 border-b border-border/20">
             <div className="border-t border-primary/20 bg-primary/5">
               <FumenRowDetail fumenId={fumenId} userId={record.user_id} />
             </div>

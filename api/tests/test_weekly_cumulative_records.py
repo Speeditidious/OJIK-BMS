@@ -47,6 +47,29 @@ def test_weekly_display_and_improvement_use_field_bests(
     assert record.improved is expected_improved
 
 
+def test_weekly_option_follows_the_highest_exscore_record():
+    """Merged rows show the arrangement of the record holding the best EX score."""
+    def score(day, client, clear, exscore, options):
+        ts = datetime(2026, 12, day, tzinfo=UTC)
+        return SimpleNamespace(
+            id=day, recorded_at=None if client == "lr2" else ts, synced_at=ts,
+            client_type=client, options=options, clear_type=clear, exscore=exscore,
+            rate=None, rank=None, min_bp=None, play_count=1,
+        )
+
+    rows = [
+        score(3, "lr2", 5, 1100, {"op_best": 10}),
+        score(4, "beatoraja", 3, 1300, {"option": 2}),
+        score(5, "beatoraja", 3, None, {"option": 4}),
+    ]
+    record = evaluate_user_records(
+        {"u": rows}, datetime(2026, 12, 3, tzinfo=UTC), datetime(2026, 12, 6, tzinfo=UTC),
+    )["u"]
+
+    assert record.best_clear_type == 5
+    assert (record.best_client_type, record.best_options) == ("beatoraja", {"option": 2})
+
+
 @pytest.mark.asyncio
 async def test_score_sort_paginates_by_independent_best_exscore(db_session):
     user_a, user_b = uuid.uuid4(), uuid.uuid4()

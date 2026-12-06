@@ -92,6 +92,15 @@ def _best_row(rows):
     return max(rows, key=_score_key)
 
 
+def _exscore_key(row) -> tuple:
+    ts = _effective_ts(row) or datetime.min.replace(tzinfo=UTC)
+    return (
+        row.exscore if row.exscore is not None else -1,
+        row.clear_type if row.clear_type is not None else -1,
+        ts,
+    )
+
+
 def _field_best(rows) -> RecordSnapshot:
     def best(field, aggregate=max):
         return aggregate(
@@ -177,6 +186,8 @@ def evaluate_user_records(
         if best_row is None or weekly_best_row is None:
             continue
         best = _field_best(rows)
+        # Merged per-field bests have no single source; the arrangement follows the best EX score.
+        option_row = max(rows, key=_exscore_key)
         baseline = _field_best([state_before(row, start) for row in pre_window]) if pre_window else None
         weekly_best = _field_best([state_before(row, end) for row in [*pre_window, *in_window]])
         improvement = _build_improvement(baseline, weekly_best)
@@ -189,8 +200,8 @@ def evaluate_user_records(
             best_rate=best.rate,
             best_rank=best.rank,
             best_play_count=max((row.play_count for row in rows if row.play_count is not None), default=None),
-            best_options=getattr(best_row, "options", None),
-            best_client_type=getattr(best_row, "client_type", None),
+            best_options=getattr(option_row, "options", None),
+            best_client_type=getattr(option_row, "client_type", None),
             weekly_score_id=(
                 str(weekly_best_row.id)
                 if getattr(weekly_best_row, "id", None) is not None
