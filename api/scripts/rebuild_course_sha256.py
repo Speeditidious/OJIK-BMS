@@ -24,7 +24,7 @@ async def main() -> None:
         courses = result.scalars().all()
         updated = 0
         for course in courses:
-            new_sha256_list = await _build_sha256_list(db, course.md5_list or [])
+            new_sha256_list = await _build_sha256_list(db, course.md5_list or [], course.sha256_list)
             if new_sha256_list != course.sha256_list:
                 course.sha256_list = new_sha256_list
                 updated += 1

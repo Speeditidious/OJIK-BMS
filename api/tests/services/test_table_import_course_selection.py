@@ -113,6 +113,25 @@ def test_group_key_falls_back_to_sha256_when_md5_missing() -> None:
 
 
 @pytest.mark.asyncio
+async def test_course_hash_fill_preserves_header_values_when_server_pair_is_missing() -> None:
+    md5_a, md5_b = "a" * 32, "b" * 32
+    sha_a, sha_b = "a" * 64, "b" * 64
+    with_header = FakeCourse("Header", [md5_a, md5_b], [], [sha_a, sha_b])
+    without_header = FakeCourse("No header", [md5_a, md5_b], [])
+
+    class HashLookup:
+        async def execute(self, statement):
+            if statement.column_descriptions[0]["name"] == "md5":
+                return _ScalarRows([(md5_a, sha_a)])
+            return _ScalarRows([])
+
+    await _fill_sha256_lists_for_courses(HashLookup(), [with_header, without_header])
+
+    assert with_header.sha256_list == [sha_a, sha_b]
+    assert without_header.sha256_list == [sha_a, None]
+
+
+@pytest.mark.asyncio
 async def test_sha_only_course_backfill_enables_lr2_matching() -> None:
     from app.utils.course_hashes import course_matches_hash
 

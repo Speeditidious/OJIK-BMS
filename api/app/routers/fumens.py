@@ -1284,7 +1284,7 @@ async def supplement_fumen_hashes(
     md5_list contains a newly-supplemented md5.
     """
     from app.models.course import Course
-    from app.services.table_import import _build_sha256_list
+    from app.services.table_import import _fill_sha256_lists_for_courses
 
     # Collect valid (md5, sha256) pairs
     pairs = [
@@ -1434,18 +1434,24 @@ async def supplement_fumen_hashes(
             md5s=newly_supplemented_md5s,
         )
 
-    # Recalculate sha256_list for courses affected by newly supplemented md5s
+    # Newly linked hashes can complete either side of a course's stage list.
     courses_updated = 0
-    if newly_supplemented_md5s:
-        courses_result = await db.execute(select(Course).where(Course.is_active.is_(True)))
-        all_active_courses = courses_result.scalars().all()
-
-        for course in all_active_courses:
-            md5_list: list = course.md5_list or []
-            if any(m in newly_supplemented_md5s for m in md5_list if m):
-                course.sha256_list = await _build_sha256_list(db, md5_list)
-                courses_updated += 1
-
+    affected_sha256s = newly_supplemented_sha256s | {
+        md5_to_sha256[md5] for md5 in newly_supplemented_md5s
+    }
+    if newly_supplemented_md5s or affected_sha256s:
+        courses_result = await db.execute(select(Course))
+        affected_courses = [
+            course for course in courses_result.scalars()
+            if newly_supplemented_md5s.intersection(course.md5_list or ())
+            or affected_sha256s.intersection(course.sha256_list or ())
+        ]
+        prior_hashes = [(course.md5_list, course.sha256_list) for course in affected_courses]
+        await _fill_sha256_lists_for_courses(db, affected_courses)
+        courses_updated = sum(
+            prior != (course.md5_list, course.sha256_list)
+            for prior, course in zip(prior_hashes, affected_courses, strict=True)
+        )
         await db.flush()
 
     await db.commit()

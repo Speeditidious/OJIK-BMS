@@ -394,9 +394,9 @@ def _missing_hash_pairs(source_hashes, existing_hashes) -> set[str]:
     }
 
 
-async def _build_sha256_list(db: AsyncSession, md5_list: list) -> list:
+async def _build_sha256_list(db: AsyncSession, md5_list: list, sha256_list: list | None = None) -> list:
     """Preserve existing SHA-256 slots and fill unknown slots from MD5 pairs."""
-    existing = []
+    existing = sha256_list or []
     pairs = await _lookup_course_hash_pairs(db, _missing_hash_pairs(md5_list, existing), source="md5")
     return _fill_hash_slots(md5_list, existing, pairs)
 
@@ -549,13 +549,13 @@ async def _fill_sha256_lists_for_courses(db: AsyncSession, courses: list[Any]) -
         (course, _normalize_hash_values(course.md5_list), _normalize_hash_values(course.sha256_list))
         for course in courses
     ]
-    wanted_sha256 = {value for _, md5, _ in records for value in md5 if value}
+    wanted_sha256 = set().union(*(_missing_hash_pairs(md5, sha) for _, md5, sha in records))
     wanted_md5 = set().union(*(_missing_hash_pairs(sha, md5) for _, md5, sha in records))
     sha_pairs = await _lookup_course_hash_pairs(db, wanted_sha256, source="md5")
     md5_pairs = await _lookup_course_hash_pairs(db, wanted_md5, source="sha256")
     for course, md5, sha in records:
-        if md5 and (not sha or len(md5) != len(sha) or not all(sha)):
-            course.sha256_list = [sha_pairs.get(value) for value in md5]
+        if md5:
+            course.sha256_list = _fill_hash_slots(md5, sha, sha_pairs)
         if sha:
             course.md5_list = _fill_hash_slots(sha, md5, md5_pairs)
 
