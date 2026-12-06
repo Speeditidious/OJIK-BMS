@@ -1284,6 +1284,7 @@ async def supplement_fumen_hashes(
     md5_list contains a newly-supplemented md5.
     """
     from app.models.course import Course
+    from app.services.fumen_popularity import mark_fumens_dirty
     from app.services.table_import import _fill_sha256_lists_for_courses
 
     # Collect valid (md5, sha256) pairs
@@ -1303,6 +1304,7 @@ async def supplement_fumen_hashes(
     supplemented = 0
     newly_supplemented_md5s: set[str] = set()
     newly_supplemented_sha256s: set[str] = set()
+    merged_fumen_ids: set[_uuid.UUID] = set()
 
     # ── Fetch md5-only rows that need a sha256 ──
     # Match rows where sha256 is absent: NULL or empty string (legacy data may store '').
@@ -1371,6 +1373,7 @@ async def supplement_fumen_hashes(
                 await db.execute(
                     sa.delete(Fumen).where(Fumen.fumen_id == md5_only_row.fumen_id)
                 )
+                merged_fumen_ids.add(sha256_row.fumen_id)
                 supplemented += 1
                 newly_supplemented_md5s.add(md5)
             else:
@@ -1454,6 +1457,7 @@ async def supplement_fumen_hashes(
         )
         await db.flush()
 
+    await mark_fumens_dirty(db, merged_fumen_ids)
     await db.commit()
     return SupplementResponse(
         supplemented=supplemented,
