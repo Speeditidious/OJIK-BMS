@@ -334,6 +334,10 @@ export const resources = {
             body: "로그인 및 서비스 제공 과정에서 계정 식별에 필요한 최소 정보와 사용자가 업로드한 플레이 데이터가 저장될 수 있습니다. 운영 목적과 직접 관계없는 개인정보 수집은 지양합니다.",
           },
           {
+            title: "접속 기록",
+            body: "서비스 이용 과정에서 IP 주소, 접속 일시, 요청 주소, 응답 결과 등의 접속 기록이 서버에 자동으로 생성·저장됩니다. 접속 기록은 과도한 요청 차단 등 보안과 서비스 안정성 확보, 장애 원인 확인 목적에만 사용하며, 일정 용량을 넘으면 오래된 기록부터 자동으로 삭제됩니다.",
+          },
+          {
             title: "쿠키 / 로컬 스토리지",
             body: "로그인 상태 유지, 테마 설정, 기본 UI 선호값 저장을 위해 브라우저 저장소가 사용될 수 있습니다. 저장 항목은 서비스 동작과 편의성 향상을 위한 범위로 제한합니다.",
           },
@@ -1570,6 +1574,10 @@ export const resources = {
             body: "During login and service operation, OJIK BMS may store the minimum account information needed for identification and play data uploaded by users. We avoid collecting personal information that is not directly related to service operation.",
           },
           {
+            title: "Access Logs",
+            body: "While you use the service, access logs such as IP address, access time, requested URL, and response result are automatically created and stored on the server. Access logs are used only for security and service stability, such as blocking excessive requests, and for investigating failures. Once the logs exceed a set size, the oldest entries are deleted automatically.",
+          },
+          {
             title: "Cookies / Local Storage",
             body: "Browser storage may be used to keep login state, theme settings, and basic UI preferences. Stored items are limited to what is needed for service behavior and convenience.",
           },
@@ -2804,6 +2812,10 @@ export const resources = {
           {
             title: "プライバシーに関する案内",
             body: "ログインおよびサービス提供の過程で、アカウント識別に必要な最小限の情報とユーザーがアップロードしたプレイデータが保存される場合があります。運営目的と直接関係のない個人情報の収集は避けます。",
+          },
+          {
+            title: "アクセスログ",
+            body: "サービス利用の過程で、IPアドレス、アクセス日時、リクエストURL、応答結果などのアクセスログがサーバーに自動的に生成・保存されます。アクセスログは過度なリクエストの遮断などのセキュリティとサービス安定性の確保、および障害原因の確認の目的にのみ使用し、一定の容量を超えると古い記録から自動的に削除されます。",
           },
           {
             title: "Cookie / ローカルストレージ",
