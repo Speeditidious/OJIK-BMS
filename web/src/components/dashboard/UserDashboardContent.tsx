@@ -66,7 +66,7 @@ import { niceTicks, decimalsForStep } from "@/lib/axis-ticks";
 import { buildDashboardUrl, getDashboardRankingTable, mergeDashboardParams } from "@/lib/dashboard-url-state.mjs";
 import { useAuthStore } from "@/stores/auth";
 import { useDashboardBmzRulePref, useUpdateDashboardBmzRulePref } from "@/hooks/use-preferences";
-import { firstSyncDatesFrom, isBmzRule, resolveDefaultBmzRule, shouldShowBmz } from "@/lib/client-types";
+import { firstSyncDatesFrom, hasBmzData, resolveDefaultBmzRule } from "@/lib/client-types";
 import { useMonthDayNotes } from "@/hooks/use-day-notes";
 import { DayNotePopover } from "@/components/fumen/DayNotePopover";
 import { getInitialBrowserSearch } from "@/lib/static-route";
@@ -506,12 +506,11 @@ export function UserDashboardContent({ userId }: { userId: string }) {
   }, [initialMigratedSearch]);
 
   const [selectedClientType, setClientType] = useState<ClientTypeFilter>("all");
-  const { data: allSummary, isSuccess: allSummaryLoaded } = usePlaySummary("all", userId);
-  const showBmz = shouldShowBmz(allSummary);
+  const { data: allSummary } = usePlaySummary("all", userId);
+  // BMZ is always selectable (like LR2 / Beatoraja); data presence only skips the BMZ calendar fetch.
+  const userHasBmzData = hasBmzData(allSummary);
   const bmzRuleCounts = allSummary?.bmz_rule_counts;
-  // A selected bmz_* rule falls back to "all" only once the summary confirms there is no BMZ data.
-  const clientType: ClientTypeFilter =
-    isBmzRule(selectedClientType) && allSummaryLoaded && !showBmz ? "all" : selectedClientType;
+  const clientType: ClientTypeFilter = selectedClientType;
   const [heatmapYear, setHeatmapYear] = useState(CURRENT_YEAR);
   const [activityRange, setActivityRange] = useState<DateRangeValue>(() => makeDefaultRange(30));
   const [activityView, setActivityView] = useState<"updates" | "plays" | "new_plays" | "rating_updates">("updates");
@@ -559,7 +558,7 @@ export function UserDashboardContent({ userId }: { userId: string }) {
   const { data: calHeatmapData } = useActivityHeatmap(calYear, clientType, userId, showCalendarOverview);
   const bmzPref = useDashboardBmzRulePref(isOwner);
   const updateBmzPref = useUpdateDashboardBmzRulePref();
-  const { data: calBmzData } = useActivityHeatmap(calYear, "bmz", userId, showCalendarOverview && showBmz);
+  const { data: calBmzData } = useActivityHeatmap(calYear, "bmz", userId, showCalendarOverview && userHasBmzData);
   const { data: calLr2Data } = useActivityHeatmap(calYear, "lr2", userId, showCalendarOverview);
   const { data: calBeatorajaData } = useActivityHeatmap(calYear, "beatoraja", userId, showCalendarOverview);
 
@@ -739,7 +738,6 @@ export function UserDashboardContent({ userId }: { userId: string }) {
           userId={userId}
           clientType={clientType}
           onClientTypeChange={setClientType}
-          showBmz={showBmz}
           bmzRuleCounts={bmzRuleCounts}
           onBmzSelect={() => setClientType(resolveDefaultBmzRule(bmzPref, bmzRuleCounts))}
           onBmzRuleSelect={(rule) => {
@@ -1037,7 +1035,7 @@ export function UserDashboardContent({ userId }: { userId: string }) {
                     clientType={clientType}
                     dataLr2={clientType === "all" ? calLr2Data?.data : undefined}
                     dataBeatoraja={clientType === "all" ? calBeatorajaData?.data : undefined}
-                    dataBmz={clientType === "all" && showBmz ? calBmzData?.data : undefined}
+                    dataBmz={clientType === "all" && userHasBmzData ? calBmzData?.data : undefined}
                     courseData={calCourseData ?? []}
                     ratingUpdatesData={calendarRatingUpdatesData}
                     ratingUpdatesPending={calendarRatingUpdatesPending}

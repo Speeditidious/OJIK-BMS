@@ -76,8 +76,11 @@ export function resolveDefaultBmzRule(pref, counts) {
   return best ?? "bmz_beatoraja";
 }
 
-/** Whether the BMZ pill should be offered, from the "all" play summary. */
-export function shouldShowBmz(summary) {
+/**
+ * Whether the user has any BMZ data, from the "all" play summary.
+ * Not a visibility gate: BMZ selectors are always offered, like LR2 / Beatoraja.
+ */
+export function hasBmzData(summary) {
   if (!summary) return false;
   if (summary.first_synced_by_client?.bmz) return true;
   return Object.values(summary.bmz_rule_counts ?? {}).some((n) => (n ?? 0) > 0);

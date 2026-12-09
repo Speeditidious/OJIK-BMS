@@ -67,8 +67,6 @@ interface StatsGridProps {
   clientType: ClientTypeFilter;
   onClientTypeChange: (ct: ClientTypeFilter) => void;
   userId?: string;
-  /** Whether the viewed user has BMZ data (BMZ pill is hidden otherwise). */
-  showBmz?: boolean;
   /** Per-rule BMZ record counts from the "all" summary; empty rules are dimmed. */
   bmzRuleCounts?: PlaySummary["bmz_rule_counts"];
   /** Called when the BMZ driver pill is clicked (parent resolves the default rule). */
@@ -82,7 +80,6 @@ export function StatsGrid({
   clientType,
   onClientTypeChange,
   userId,
-  showBmz = false,
   bmzRuleCounts,
   onBmzSelect,
   onBmzRuleSelect,
@@ -110,21 +107,19 @@ export function StatsGrid({
             {opt.value === "all" ? t("dashboard.stats.allClients") : opt.value === "lr2" ? "LR2" : "Beatoraja"}
           </Button>
         ))}
-        {showBmz && (
-          <Button
-            variant="ghost"
-            size="sm"
-            aria-pressed={isBmzRule(clientType)}
-            className={cn(PILL_BASE, isBmzRule(clientType) ? PILL_ACTIVE : "text-muted-foreground")}
-            onClick={() => onBmzSelect?.()}
-          >
-            BMZ
-          </Button>
-        )}
+        <Button
+          variant="ghost"
+          size="sm"
+          aria-pressed={isBmzRule(clientType)}
+          className={cn(PILL_BASE, isBmzRule(clientType) ? PILL_ACTIVE : "text-muted-foreground")}
+          onClick={() => onBmzSelect?.()}
+        >
+          BMZ
+        </Button>
       </div>
 
       {/* BMZ rule sub-selector */}
-      {showBmz && isBmzRule(clientType) && (
+      {isBmzRule(clientType) && (
         <div
           role="group"
           aria-label={t("dashboard.stats.bmzRuleGroupAria")}

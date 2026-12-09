@@ -18,7 +18,7 @@ import {
   normalizeClearTypeVisibility,
   resolveCalculatorClientType,
   resolveDefaultBmzRule,
-  shouldShowBmz,
+  hasBmzData,
   sourceBadgeInfo,
   visibilityKeyFor,
 } from "./client-types-core.mjs";
@@ -86,11 +86,11 @@ test("default BMZ rule: zero or missing counts fall back to bmz_beatoraja", () =
 });
 
 test("BMZ pill is shown by first-sync marker or any positive rule count", () => {
-  assert.equal(shouldShowBmz(undefined), false);
-  assert.equal(shouldShowBmz({ first_synced_by_client: { lr2: "2026-01-01" } }), false);
-  assert.equal(shouldShowBmz({ first_synced_by_client: { bmz: "2026-02-01T00:00:00Z" } }), true);
-  assert.equal(shouldShowBmz({ bmz_rule_counts: { bmz_beatoraja: 0 } }), false);
-  assert.equal(shouldShowBmz({ bmz_rule_counts: { bmz_lr2oraja_dx: 1 } }), true);
+  assert.equal(hasBmzData(undefined), false);
+  assert.equal(hasBmzData({ first_synced_by_client: { lr2: "2026-01-01" } }), false);
+  assert.equal(hasBmzData({ first_synced_by_client: { bmz: "2026-02-01T00:00:00Z" } }), true);
+  assert.equal(hasBmzData({ bmz_rule_counts: { bmz_beatoraja: 0 } }), false);
+  assert.equal(hasBmzData({ bmz_rule_counts: { bmz_lr2oraja_dx: 1 } }), true);
 });
 
 test("first-sync marker visibility never maps bmz_* to all", () => {

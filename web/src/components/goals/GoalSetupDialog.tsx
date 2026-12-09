@@ -58,9 +58,8 @@ import { displayClearType } from "@/lib/clear-type-display";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { DifficultyTable, DifficultyTableDetail, FumenListItem, FumenSearchField, TableFumen } from "@/types";
-import { usePlaySummary } from "@/hooks/use-analysis";
 import { ClientTypeButtons } from "@/components/common/ClientTypeButtons";
-import { clientDisplayLabel, isBmzRule, shouldShowBmz } from "@/lib/client-types";
+import { clientDisplayLabel } from "@/lib/client-types";
 
 
 type ChartScope = "rating" | "table" | "all";
@@ -2155,8 +2154,6 @@ function CourseAdjustPanel({
   onContinue: () => void;
 }) {
   const { t } = useTranslation();
-  const bmzSummary = usePlaySummary("all");
-  const showBmz = shouldShowBmz(bmzSummary.data) || isBmzRule(clientType);
   const currentClear = baseline?.clear_type ?? 0;
   const adjustedClear = value.clearType;
   const target = courseAdjustTarget(value, baseline);
@@ -2206,7 +2203,7 @@ function CourseAdjustPanel({
           <span className="text-caption font-semibold text-primary">
             {t("ranking.detail.calculator.adjusted")}
           </span>
-          <ClientTypeButtons value={clientType} onChange={onClientTypeChange} showBmz={showBmz} />
+          <ClientTypeButtons value={clientType} onChange={onClientTypeChange} />
         </div>
         <CourseGoalColumnHeader t={t} />
         <div className={cn("grid items-stretch", COURSE_GOAL_GRID_TEMPLATE, CLEAR_ROW_STATIC_CLASS[adjustedClear] ?? "")}>

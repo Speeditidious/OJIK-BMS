@@ -15,7 +15,7 @@ export function resolveDefaultBmzRule(
   pref: string | null | undefined,
   counts: Partial<Record<BmzRuleType, number>> | null | undefined,
 ): BmzRuleType;
-export function shouldShowBmz(
+export function hasBmzData(
   summary:
     | {
         first_synced_by_client?: Record<string, string | null | undefined> | null;

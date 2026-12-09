@@ -48,7 +48,7 @@ import { cn } from "@/lib/utils";
 import { useAuthStore } from "@/stores/auth";
 import { useDashboardBmzRulePref } from "@/hooks/use-preferences";
 import { ClientTypeButtons } from "@/components/common/ClientTypeButtons";
-import { isBmzRule, judgmentFamily, resolveCalculatorClientType, shouldShowBmz } from "@/lib/client-types";
+import { hasBmzData, isBmzRule, judgmentFamily, resolveCalculatorClientType } from "@/lib/client-types";
 
 /**
  * Clear types offered in the adjustable select, in display order. The UI keeps
@@ -410,7 +410,6 @@ export function RatingCalculatorDialog({
   const lr2Summary = usePlaySummary("lr2", userId ?? undefined, open && !!userId);
   const beatorajaSummary = usePlaySummary("beatoraja", userId ?? undefined, open && !!userId);
   const allSummary = usePlaySummary("all", userId ?? undefined, open && !!userId);
-  const showBmz = shouldShowBmz(allSummary.data) || isBmzRule(adjustedClientType);
 
   const authUser = useAuthStore((state) => state.user);
   const viewingOwn = !userId || userId === authUser?.id;
@@ -418,7 +417,7 @@ export function RatingCalculatorDialog({
   const bmzCounts = allSummary.data?.bmz_rule_counts;
   // BMZ defaults apply only once all summaries have loaded, so LR2/Beatoraja users never flash a BMZ rule.
   const summariesLoaded = lr2Summary.isSuccess && beatorajaSummary.isSuccess && allSummary.isSuccess;
-  const bmzDefault = summariesLoaded && shouldShowBmz(allSummary.data) ? { pref: bmzPref, counts: bmzCounts } : null;
+  const bmzDefault = summariesLoaded && hasBmzData(allSummary.data) ? { pref: bmzPref, counts: bmzCounts } : null;
 
   const preferredClientType = useMemo(
     () =>
@@ -744,7 +743,6 @@ export function RatingCalculatorDialog({
             <SectionTitle label={t("ranking.detail.calculator.adjusted")} accent>
               <ClientTypeButtons
                 value={adjustedClientType}
-                showBmz={showBmz}
                 defaultBmzRule={isBmzRule(preferredClientType) ? preferredClientType : null}
                 onChange={(ct) => {
                   setAdjustedClientType(ct);

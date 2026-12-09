@@ -10,8 +10,6 @@ interface ClientTypeButtonsProps {
   value: string;
   /** Always receives "lr2" | "beatoraja" | a BMZ rule. */
   onChange: (clientType: string) => void;
-  /** Whether the BMZ driver button is offered (user has BMZ data or the current value is a BMZ rule). */
-  showBmz: boolean;
   /** Rule selected when BMZ is pressed with no remembered rule (saved/prevalent); falls back to bmz_beatoraja. */
   defaultBmzRule?: BmzRuleType | null;
 }
@@ -30,7 +28,7 @@ function pillClass(active: boolean) {
  * While BMZ is active, its three rule buttons appear to its right (wrapping on narrow widths);
  * BMZ and exactly one rule are active together. The last chosen rule is remembered for re-entry.
  */
-export function ClientTypeButtons({ value, onChange, showBmz, defaultBmzRule = null }: ClientTypeButtonsProps) {
+export function ClientTypeButtons({ value, onChange, defaultBmzRule = null }: ClientTypeButtonsProps) {
   const { t } = useTranslation();
   const ruleGroupId = useId();
   const [lastRule, setLastRule] = useState<string | null>(null);
@@ -45,21 +43,19 @@ export function ClientTypeButtons({ value, onChange, showBmz, defaultBmzRule = n
           {ct === "lr2" ? "LR2" : "Beatoraja"}
         </button>
       ))}
-      {showBmz && (
-        <button
-          type="button"
-          aria-pressed={bmzActive}
-          aria-expanded={bmzActive}
-          aria-controls={ruleGroupId}
-          onClick={() => {
-            if (!bmzActive) onChange(bmzRule);
-          }}
-          className={pillClass(bmzActive)}
-        >
-          BMZ
-        </button>
-      )}
-      {showBmz && bmzActive && (
+      <button
+        type="button"
+        aria-pressed={bmzActive}
+        aria-expanded={bmzActive}
+        aria-controls={ruleGroupId}
+        onClick={() => {
+          if (!bmzActive) onChange(bmzRule);
+        }}
+        className={pillClass(bmzActive)}
+      >
+        BMZ
+      </button>
+      {bmzActive && (
         <div id={ruleGroupId} role="group" aria-label={t("goals.setup.bmzGroup")} className="flex flex-wrap items-center gap-1">
           <span className="mx-0.5 h-4 w-px bg-border" aria-hidden />
           {BMZ_RULE_TYPES.map((rule) => (

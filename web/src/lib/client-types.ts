@@ -14,6 +14,7 @@ export {
   envSortIndex,
   firstSyncDatesFrom,
   firstSyncFamilyVisible,
+  hasBmzData,
   isBmzClient,
   isFirstSyncDate,
   visibleFirstSyncDates,
@@ -21,7 +22,6 @@ export {
   judgmentFamily,
   resolveCalculatorClientType,
   resolveDefaultBmzRule,
-  shouldShowBmz,
   sourceBadgeInfo,
   visibilityKeyFor,
 } from "./client-types-core.mjs";
