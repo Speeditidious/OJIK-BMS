@@ -50,6 +50,8 @@ import { useDashboardSyncMonitor } from "@/hooks/use-dashboard-sync";
 import { RatingPendingNote } from "@/components/dashboard/RatingPendingNote";
 import { isPendingResponse } from "@/lib/dashboard-sync-core.mjs";
 import { useUserProfile } from "@/hooks/use-user-profile";
+import { useUserFavoriteTables } from "@/hooks/use-tables";
+import { Skeleton } from "@/components/ui/skeleton";
 import { useMyRank, useRankingHistory, useRankingTables } from "@/hooks/use-rankings";
 import type {
   RatingContributionScope,
@@ -487,6 +489,12 @@ export function UserDashboardContent({ userId }: { userId: string }) {
 
   const { data: profileUser, isLoading: profileLoading } = useUserProfile(userId);
   const { data: rankingTables = [], isLoading: rankingTablesLoading } = useRankingTables();
+  // Start the favorite-table lookups in parallel with the profile request.
+  // TableClearSection only mounts after the profile resolves and needs these
+  // (same query keys) to pick its table before requesting the clear distribution;
+  // fetching them here removes one sequential round trip from the initial load.
+  useUserFavoriteTables(userId);
+  useUserFavoriteTables(authInitialized && currentUser?.id ? currentUser.id : undefined);
 
   useEffect(() => {
     const syncSearchParams = () => {
@@ -691,9 +699,20 @@ export function UserDashboardContent({ userId }: { userId: string }) {
   }
 
   if (profileLoading) {
+    // Page skeleton instead of a blank spinner; data requests above are already in flight.
     return (
-      <div className="flex min-h-screen items-center justify-center bg-background">
-        <div className="h-8 w-8 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+      <div className="min-h-screen bg-background">
+        <Navbar />
+        <main className="container mx-auto space-y-6 px-4 py-8" aria-busy="true">
+          <div className="flex items-center gap-3">
+            <LayoutDashboard className="h-7 w-7 text-primary" />
+            <h1 className="text-3xl font-bold">{t("common.nav.dashboard")}</h1>
+          </div>
+          <Skeleton className="h-20 w-full" />
+          <Skeleton className="h-24 w-full" />
+          <Skeleton className="h-10 w-80 max-w-full" />
+          <Skeleton className="h-96 w-full" />
+        </main>
       </div>
     );
   }
