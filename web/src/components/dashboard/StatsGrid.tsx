@@ -197,13 +197,6 @@ export function StatsGrid({
         )}
       </div>
       </TooltipProvider>
-
-      {/* BMZ player stats are shared by all rules, so say so next to the totals. */}
-      {isBmzRule(clientType) && data && (
-        <p className="mt-2 text-label text-muted-foreground">
-          {t("dashboard.stats.bmzStatsRuleAgnostic")}
-        </p>
-      )}
     </div>
   );
 }

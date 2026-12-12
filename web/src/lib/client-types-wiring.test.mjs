@@ -25,7 +25,6 @@ test("BMZ preference is only read for the owner and stored under dashboard_bmz_r
 const KEYS = [
   ["dashboard", "stats", "bmzRuleGroupAria"],
   ["dashboard", "stats", "clientGroupAria"],
-  ["dashboard", "stats", "bmzStatsRuleAgnostic"],
   ["dashboard", "stats", "bmzRuleNoRecords"],
   ["fumenRowDetail", "clientLabel", "bmz_lr2oraja"],
   ["fumenRowDetail", "clientLabel", "bmz_beatoraja"],
