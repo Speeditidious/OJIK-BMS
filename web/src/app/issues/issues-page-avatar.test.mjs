@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(__dirname, "[issueId]", "page.tsx"), "utf8");
+const source = readFileSync(join(__dirname, "[issueId]", "IssuePageClient.tsx"), "utf8");
 
 assert.match(
   source,
