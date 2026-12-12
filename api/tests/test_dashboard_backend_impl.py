@@ -86,26 +86,36 @@ def test_contribution_query_matches_symbol_separated_title() -> None:
     assert _matches_contribution_query(row, "missing") is False
 
 
-def test_initial_sync_exclusion_filters_apply_to_all_first_synced_clients():
+def test_initial_sync_exclusion_filters_hide_only_bulk_days_of_each_client():
     user = SimpleNamespace(
         first_synced_at={
             "lr2": "2026-05-06T09:00:00+00:00",
             "beatoraja": "2026-05-06T10:00:00+00:00",
+            "bmz": "2026-12-12T08:44:00+00:00",
             "invalid": "not-a-timestamp",
         }
     )
+    bulk_days = {
+        "lr2": frozenset({date(2026, 5, 6)}),
+        "beatoraja": frozenset({date(2025, 1, 6)}),
+        "bmz": frozenset(),  # small first sync: nothing hidden
+    }
 
-    conditions = _initial_sync_exclusion_filters(user)
+    conditions = _initial_sync_exclusion_filters(user, bulk_days)
     compiled = _compile_conditions(conditions)
 
     assert len(conditions) == 2
     assert "user_scores.client_type != 'lr2'" in compiled
     assert "user_scores.client_type != 'beatoraja'" in compiled
+    assert "bmz" not in compiled
     assert "user_scores.synced_at > '2026-05-06 12:00:00+00:00'" in compiled
     assert "user_scores.synced_at > '2026-05-06 13:00:00+00:00'" in compiled
+    assert "NOT IN ('2026-05-06')" in compiled
+    assert "NOT IN ('2025-01-06')" in compiled
+    assert _initial_sync_exclusion_filters(user, {}) == []
 
 
-def test_initial_sync_exclusion_subquery_filters_apply_to_all_first_synced_clients():
+def test_initial_sync_exclusion_subquery_filters_hide_only_bulk_days():
     user = SimpleNamespace(
         first_synced_at={
             "lr2": "2026-05-06T09:00:00+00:00",
@@ -115,9 +125,11 @@ def test_initial_sync_exclusion_subquery_filters_apply_to_all_first_synced_clien
     subq = select(
         UserScore.client_type.label("client_type"),
         UserScore.synced_at.label("synced_at"),
+        UserScore.synced_at.label("day"),
     ).subquery()
+    bulk_days = {"lr2": frozenset({date(2026, 5, 6)}), "beatoraja": frozenset({date(2026, 5, 6)})}
 
-    conditions = _initial_sync_exclusion_for_subq(user, subq)
+    conditions = _initial_sync_exclusion_for_subq(user, subq, bulk_days)
     compiled = _compile_conditions(conditions)
 
     assert len(conditions) == 2
@@ -429,6 +441,11 @@ async def test_score_updates_uses_target_user_for_initial_sync_flag(monkeypatch)
 
     monkeypatch.setattr("app.routers.analysis._resolve_target_user", fake_resolve_target_user)
     monkeypatch.setattr("app.routers.analysis._build_course_indexes", fake_build_course_indexes)
+
+    async def no_bulk_days(_db, _user):
+        return {"beatoraja": frozenset()}
+
+    monkeypatch.setattr("app.routers.analysis.fetch_bulk_initial_sync_days", no_bulk_days)
     monkeypatch.setattr(
         "app.routers.analysis._match_course_from_indexes",
         lambda *_args, **_kwargs: SimpleNamespace(name="Test Course", dan_title="Test Dan"),

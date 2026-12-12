@@ -25,7 +25,12 @@ from app.services.client_aggregation import (
     PerClientBest,
     aggregate_source_client,
 )
-from app.services.initial_sync import initial_sync_cutoff, is_initial_sync_timestamp
+from app.services.initial_sync import (
+    fetch_bulk_initial_sync_days,
+    initial_sync_cutoff,
+    is_initial_sync_timestamp,
+    score_day_expr,
+)
 from app.services.level_display_preferences import (
     resolve_non_regular_hidden_levels,
     resolve_visible_table_ids,
@@ -190,21 +195,44 @@ async def _resolve_target_user(
     return target_user
 
 
-def _initial_sync_exclusion_filters(user: User) -> list:
-    """Return SQLAlchemy filters that exclude scores imported during the initial
-    bulk sync (synced_at <= first_synced_at[client_type] + initial sync window).
-    """
+def _bulk_initial_sync_conditions(
+    user: User,
+    bulk_days: dict[str, frozenset[date_cls]],
+    client_col,
+    synced_col,
+    day_col,
+) -> list:
+    """Hide first-sync rows only on that client's bulk days (see BULK_INITIAL_SYNC_MIN_ROWS)."""
     conditions = []
     for client_type, ts_str in (user.first_synced_at or {}).items():
         cutoff = initial_sync_cutoff(ts_str)
-        if cutoff is not None:
-            conditions.append(
-                or_(
-                    not_(score_client_filter(UserScore.client_type, client_type)),
-                    UserScore.synced_at > cutoff,
-                )
+        days = bulk_days.get(client_type)
+        if cutoff is None or not days:
+            continue
+        conditions.append(
+            or_(
+                not_(score_client_filter(client_col, client_type)),
+                synced_col > cutoff,
+                day_col.notin_(sorted(days)),
             )
+        )
     return conditions
+
+
+def _initial_sync_exclusion_filters(user: User, bulk_days: dict[str, frozenset[date_cls]]) -> list:
+    """Return UserScore filters that hide bulk first-sync days.
+
+    First-sync rows (synced_at <= first_synced_at[client] + window) stay visible
+    unless that client's first sync put at least BULK_INITIAL_SYNC_MIN_ROWS chart
+    rows on the same UTC day; `bulk_days` comes from fetch_bulk_initial_sync_days.
+    """
+    return _bulk_initial_sync_conditions(
+        user,
+        bulk_days,
+        UserScore.client_type,
+        UserScore.synced_at,
+        score_day_expr(UserScore.recorded_at, UserScore.synced_at),
+    )
 
 
 
@@ -590,19 +618,9 @@ def _improvement_filter(subq):
     )
 
 
-def _initial_sync_exclusion_for_subq(user: User, subq) -> list:
-    """Like _initial_sync_exclusion_filters but operates on a subquery's columns."""
-    conditions = []
-    for client_type, ts_str in (user.first_synced_at or {}).items():
-        cutoff = initial_sync_cutoff(ts_str)
-        if cutoff is not None:
-            conditions.append(
-                or_(
-                    not_(score_client_filter(subq.c.client_type, client_type)),
-                    subq.c.synced_at > cutoff,
-                )
-            )
-    return conditions
+def _initial_sync_exclusion_for_subq(user: User, subq, bulk_days: dict[str, frozenset[date_cls]]) -> list:
+    """Like _initial_sync_exclusion_filters but operates on an activity subquery's columns."""
+    return _bulk_initial_sync_conditions(user, bulk_days, subq.c.client_type, subq.c.synced_at, subq.c.day)
 
 
 async def _get_daily_plays(
@@ -924,7 +942,9 @@ async def get_activity_heatmap(
         subq.c.day >= start.date(),
         subq.c.day < end.date(),
     ]
-    outer_filters.extend(_initial_sync_exclusion_for_subq(target_user, subq))
+    outer_filters.extend(
+        _initial_sync_exclusion_for_subq(target_user, subq, await fetch_bulk_initial_sync_days(db, target_user))
+    )
 
     result = await db.execute(
         select(
@@ -1015,7 +1035,9 @@ async def get_activity_bar(
         subq.c.day >= from_date,
         subq.c.day < until_date,
     ]
-    outer_filters.extend(_initial_sync_exclusion_for_subq(target_user, subq))
+    outer_filters.extend(
+        _initial_sync_exclusion_for_subq(target_user, subq, await fetch_bulk_initial_sync_days(db, target_user))
+    )
 
     result = await db.execute(
         select(
@@ -1334,7 +1356,7 @@ async def get_recent_updates(
     recent_filter = [UserScore.user_id == target_user.id, _non_no_play_score_filter()]
     if client_type:
         recent_filter.append(score_client_filter(UserScore.client_type, client_type))
-    recent_filter.extend(_initial_sync_exclusion_filters(target_user))
+    recent_filter.extend(_initial_sync_exclusion_filters(target_user, await fetch_bulk_initial_sync_days(db, target_user)))
     if date:
         effective_date = cast(func.timezone("UTC", effective_ts), Date)
         recent_filter.append(effective_date == date_cls.fromisoformat(date))
@@ -1498,7 +1520,9 @@ async def get_recent_updates(
         subq_day = _build_activity_subquery(target_user, client_type)
         is_imp_day = _improvement_filter(subq_day)
         target_date_obj = date_cls.fromisoformat(date)
-        excl_day = _initial_sync_exclusion_for_subq(target_user, subq_day)
+        excl_day = _initial_sync_exclusion_for_subq(
+            target_user, subq_day, await fetch_bulk_initial_sync_days(db, target_user)
+        )
         counts_res = await db.execute(
             select(
                 func.count().filter(is_imp_day & (subq_day.c.rn_in_day == 1)).label("updates"),
@@ -1673,7 +1697,7 @@ async def get_course_activity(
 
     if client_type:
         filters.append(score_client_filter(UserScore.client_type, client_type))
-    filters.extend(_initial_sync_exclusion_filters(target_user))
+    filters.extend(_initial_sync_exclusion_filters(target_user, await fetch_bulk_initial_sync_days(db, target_user)))
 
     result = await db.execute(
         select(UserScore, event_clear_type.label("event_clear_type"))
@@ -2148,7 +2172,7 @@ async def get_score_updates(
     base_filters = [UserScore.user_id == target_user.id, _non_no_play_score_filter()]
     if client_type:
         base_filters.append(score_client_filter(UserScore.client_type, client_type))
-    base_filters.extend(_initial_sync_exclusion_filters(target_user))
+    base_filters.extend(_initial_sync_exclusion_filters(target_user, await fetch_bulk_initial_sync_days(db, target_user)))
     if date:
         effective_date = cast(func.timezone("UTC", effective_ts), Date)
         base_filters.append(effective_date == date_cls.fromisoformat(date))
