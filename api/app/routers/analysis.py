@@ -1,5 +1,6 @@
 """Play analysis data endpoints."""
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from datetime import date as date_cls
 from types import SimpleNamespace
@@ -303,13 +304,18 @@ def _build_fumen_aggregate(
     rows: list[Any],
     md5_to_sha256: dict[str, str],
     first_synced_at: dict[str, str] | None = None,
+    key_for_row: Callable[[Any], tuple[str | None, str | None]] | None = None,
 ) -> dict[tuple[str | None, str | None], dict[str, Any]]:
     aggregated: dict[tuple[str | None, str | None], dict[str, Any]] = {}
     per_fumen_client: dict[tuple[str | None, str | None], dict[str, dict[str, Any]]] = {}
     history_by_key: dict[tuple[str | None, str | None], list[dict[str, Any]]] = {}
 
     for row in rows:
-        key = _canonical_fumen_key(row.fumen_sha256, row.fumen_md5, md5_to_sha256)
+        key = (
+            key_for_row(row)
+            if key_for_row is not None
+            else _canonical_fumen_key(row.fumen_sha256, row.fumen_md5, md5_to_sha256)
+        )
         if key == (None, None) or not row.client_type:
             continue
         recorded_at = getattr(row, "recorded_at", None)
@@ -1969,8 +1975,8 @@ async def get_table_clear_distribution(
         if f.md5:
             md5_list.append(f.md5)
 
-    # Build OR filter across both hash types
-    hash_filter = []
+    # Build OR filter across both hash types and the canonical fumen_id link
+    hash_filter = [UserScore.fumen_id.in_([f.fumen_id for f in fumens])]
     if sha256_list:
         hash_filter.append(UserScore.fumen_sha256.in_(sha256_list))
     if md5_list:
@@ -2009,6 +2015,7 @@ async def get_table_clear_distribution(
 
     scores_result = await db.execute(
         select(
+            UserScore.fumen_id,
             UserScore.fumen_sha256,
             UserScore.fumen_md5,
             UserScore.client_type,
@@ -2031,10 +2038,24 @@ async def get_table_clear_distribution(
         for fumen in songs_data
         if fumen["md5"] and fumen["sha256"]
     }
+    # Same identity rule as score_matches_fumen: a linked fumen_id wins, and hashes
+    # match only unlinked rows. A fumen row can carry other hashes than the chart a
+    # linked score was played on, so hash-only matching would show NO PLAY.
+    fumen_key_by_id = {
+        f.fumen_id: _canonical_fumen_key(f.sha256 or None, f.md5 or None, md5_to_sha256)
+        for f in fumens
+    }
+
+    def _score_key(row: Any) -> tuple[str | None, str | None]:
+        if row.fumen_id is not None:
+            return fumen_key_by_id.get(row.fumen_id, (None, None))
+        return _canonical_fumen_key(row.fumen_sha256, row.fumen_md5, md5_to_sha256)
+
     aggregate_map = _build_fumen_aggregate(
         list(score_rows),
         md5_to_sha256,
         getattr(target_user, "first_synced_at", None),
+        key_for_row=_score_key,
     )
 
     # Build song list and level histogram simultaneously

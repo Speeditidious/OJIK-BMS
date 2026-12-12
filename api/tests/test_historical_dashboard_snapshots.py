@@ -87,8 +87,10 @@ def _make_score(
     synced_at,
     fumen_hash_others=None,
     client_type="lr2",
+    fumen_id=None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
+        fumen_id=fumen_id,
         fumen_sha256=sha256,
         fumen_md5=md5,
         fumen_hash_others=fumen_hash_others,
@@ -390,6 +392,58 @@ async def test_historical_snapshot_includes_lr2_md5_only_fumen() -> None:
     assert lr2_song["clear_type"] == 2, (
         f"Expected EASY (2) for LR2 song, got {lr2_song['clear_type']}"
     )
+
+
+async def test_current_snapshot_matches_score_linked_only_by_fumen_id() -> None:
+    """A score linked to a table fumen by fumen_id must count even when its hashes differ.
+
+    Production case: the table fumen row carries other hashes than the chart the
+    user played, while the score row's fumen_id still points to that fumen.
+    """
+    user = _make_user()
+    linked_score = _make_score(
+        sha256=None,
+        md5="f" * 32,
+        clear_type=8,
+        recorded_at=_dt(2026, 4, 10),
+        synced_at=_dt(2026, 4, 10),
+        fumen_id=_FUMEN_ID_A,
+    )
+    db = _make_db(_make_fumen_rows(), [linked_score])
+
+    async with _make_client_ctx(user, db) as ac:
+        resp = await ac.get(
+            f"/analysis/table/{_TABLE_ID}/clear-distribution",
+            params={"user_id": str(_USER_ID)},
+        )
+
+    assert resp.status_code == 200, resp.text
+    song_a = next(s for s in resp.json()["songs"] if s["title"] == "Song A")
+    assert song_a["clear_type"] == 8
+
+
+async def test_current_snapshot_ignores_hash_match_linked_to_other_fumen() -> None:
+    """A hash match must not count when the score's fumen_id points to another fumen."""
+    user = _make_user()
+    other_score = _make_score(
+        sha256=_SHA256_A,
+        md5=_MD5_A,
+        clear_type=8,
+        recorded_at=_dt(2026, 4, 10),
+        synced_at=_dt(2026, 4, 10),
+        fumen_id=uuid.uuid4(),
+    )
+    db = _make_db(_make_fumen_rows(), [other_score])
+
+    async with _make_client_ctx(user, db) as ac:
+        resp = await ac.get(
+            f"/analysis/table/{_TABLE_ID}/clear-distribution",
+            params={"user_id": str(_USER_ID)},
+        )
+
+    assert resp.status_code == 200, resp.text
+    song_a = next(s for s in resp.json()["songs"] if s["title"] == "Song A")
+    assert song_a["clear_type"] == 0
 
 
 # ---------------------------------------------------------------------------
