@@ -57,6 +57,10 @@ class _FakeRequest:
     def __init__(self, pks: str = "") -> None:
         self.query_params = {"pks": pks}
         self.session = {"admin_user_id": str(uuid.uuid4())}
+        # sqladmin >= 0.33 resolves the user id from request.scope["session"]
+        # and stores it on request.state.
+        self.scope = {"session": self.session}
+        self.state = SimpleNamespace()
         self.url_for_calls: list[tuple[str, dict[str, Any]]] = []
 
     def url_for(self, name: str, **kwargs: Any) -> str:
@@ -248,13 +252,15 @@ async def test_difficulty_table_admin_actions_redirect_to_real_identity(monkeypa
     monkeypatch.setattr("app.services.ranking_config.get_ranking_config", lambda: (_ for _ in ()).throw(RuntimeError()))
     monkeypatch.setattr("app.tasks.ranking_calculator.recalculate_all_rankings.delay", fake_delay)
 
+    # sqladmin >= 0.33 checks is_accessible() on the view instance before the action runs.
+    view = DifficultyTableAdmin()
     for action, pks in [
         (DifficultyTableAdmin.sync_selected_tables, "abc"),
         (DifficultyTableAdmin.sync_all_tables, ""),
         (DifficultyTableAdmin.recalculate_rankings, "abc"),
     ]:
         request = _FakeRequest(pks=pks)
-        response = await action(DifficultyTableAdmin, request)
+        response = await action(view, request)
         assert response.status_code == 302
         assert request.url_for_calls[-1][0] == "admin:details"
         assert request.url_for_calls[-1][1]["identity"] == "admin-action-log"

@@ -1,5 +1,6 @@
 """Tests for fumen list search/sort SQL construction."""
 
+import re
 import uuid
 from types import SimpleNamespace
 
@@ -109,7 +110,8 @@ def test_basic_text_bucket_excludes_normalized_infix_matches() -> None:
 
     assert "lower(coalesce(fumens.title" in bucket_sql
     assert "~ '(^|[^[:alnum:]])air([^[:alnum:]]|$)'" in bucket_sql
-    assert "LIKE 'air%%' ESCAPE '\\\\'" in bucket_sql
+    # The ESCAPE literal is one backslash; SQLAlchemy 2.0 renders it doubled, 2.1 single.
+    assert re.search(r"LIKE 'air%%' ESCAPE '\\{1,2}'", bucket_sql)
     assert "LIKE 'air%%'" in bucket_sql
     assert "ELSE 99" in bucket_sql
 
