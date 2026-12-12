@@ -519,6 +519,9 @@ export function UserDashboardContent({ userId }: { userId: string }) {
   const userHasBmzData = hasBmzData(allSummary);
   const bmzRuleCounts = allSummary?.bmz_rule_counts;
   const clientType: ClientTypeFilter = selectedClientType;
+  // Activity summary and calendar always show the combined view; the client
+  // filter only scopes the stats grid and clear distribution.
+  const activityClientType: ClientTypeFilter = "all";
   const [heatmapYear, setHeatmapYear] = useState(CURRENT_YEAR);
   const [activityRange, setActivityRange] = useState<DateRangeValue>(() => makeDefaultRange(30));
   const [activityView, setActivityView] = useState<"updates" | "plays" | "new_plays" | "rating_updates">("updates");
@@ -551,19 +554,19 @@ export function UserDashboardContent({ userId }: { userId: string }) {
 
   const { data: heatmapData, isLoading: heatmapLoading } = useActivityHeatmap(
     heatmapYear,
-    clientType,
+    activityClientType,
     userId,
     showActivityOverview,
   );
   const { data: barData, isLoading: barLoading } = useActivityBar({
     mode: activityBarMode,
-    clientType,
+    clientType: activityClientType,
     userId,
     enabled: showActivityOverview,
   });
   const { data: summaryData } = usePlaySummary("all", userId, showAnyActivityOverview);
 
-  const { data: calHeatmapData } = useActivityHeatmap(calYear, clientType, userId, showCalendarOverview);
+  const { data: calHeatmapData } = useActivityHeatmap(calYear, activityClientType, userId, showCalendarOverview);
   const bmzPref = useDashboardBmzRulePref(isOwner);
   const updateBmzPref = useUpdateDashboardBmzRulePref();
   const { data: calBmzData } = useActivityHeatmap(calYear, "bmz", userId, showCalendarOverview && userHasBmzData);
@@ -583,7 +586,7 @@ export function UserDashboardContent({ userId }: { userId: string }) {
   const { data: heatmapCourseData } = useCourseActivity(
     heatmapYear,
     undefined,
-    clientType,
+    activityClientType,
     undefined,
     userId,
     showActivityOverview,
@@ -591,7 +594,7 @@ export function UserDashboardContent({ userId }: { userId: string }) {
   const { data: barCourseData } = useCourseActivity(
     undefined,
     undefined,
-    clientType,
+    activityClientType,
     undefined,
     userId,
     showActivityOverview,
@@ -599,7 +602,7 @@ export function UserDashboardContent({ userId }: { userId: string }) {
   const { data: calCourseData } = useCourseActivity(
     calYear,
     undefined,
-    clientType,
+    activityClientType,
     undefined,
     userId,
     showCalendarOverview,
@@ -823,7 +826,7 @@ export function UserDashboardContent({ userId }: { userId: string }) {
               <CalendarDayDetail
                 userId={userId}
                 date={activityDate}
-                clientType={clientType}
+                clientType={activityClientType}
                 onBack={handleBackToActivity}
                 backLabel={t("dashboard.dayDetail.backToActivity")}
                 isOwner={isOwner}
@@ -887,7 +890,7 @@ export function UserDashboardContent({ userId }: { userId: string }) {
                         data={heatmapData?.data ?? []}
                         year={heatmapYear}
                         firstSyncDates={firstSyncDates}
-                        clientType={clientType}
+                        clientType={activityClientType}
                         courseData={heatmapCourseData ?? []}
                         viewMode={activityView}
                       />
@@ -933,7 +936,7 @@ export function UserDashboardContent({ userId }: { userId: string }) {
                       <ActivityBarChart
                         data={barData?.data ?? []}
                         firstSyncDates={firstSyncDates}
-                        clientType={clientType}
+                        clientType={activityClientType}
                         courseData={barCourseData ?? []}
                         activeModes={activitySeries}
                         rangeFrom={activityRange.range.from}
@@ -1001,7 +1004,7 @@ export function UserDashboardContent({ userId }: { userId: string }) {
                 </Card>
 
                 <RecentActivity
-                  clientType={clientType}
+                  clientType={activityClientType}
                   heatmapData={heatmapData?.data ?? []}
                   ratingUpdatesByDate={heatmapRatingMap}
                   firstSyncDates={firstSyncDates}
@@ -1017,7 +1020,7 @@ export function UserDashboardContent({ userId }: { userId: string }) {
               <CalendarDayDetail
                 userId={userId}
                 date={calendarDate}
-                clientType={clientType}
+                clientType={activityClientType}
                 onBack={handleBackToCalendar}
                 backLabel={t("dashboard.calendar.back")}
                 isOwner={isOwner}
@@ -1051,10 +1054,10 @@ export function UserDashboardContent({ userId }: { userId: string }) {
                       setCalMonth(month);
                     }}
                     firstSyncDates={firstSyncDates}
-                    clientType={clientType}
-                    dataLr2={clientType === "all" ? calLr2Data?.data : undefined}
-                    dataBeatoraja={clientType === "all" ? calBeatorajaData?.data : undefined}
-                    dataBmz={clientType === "all" && userHasBmzData ? calBmzData?.data : undefined}
+                    clientType={activityClientType}
+                    dataLr2={calLr2Data?.data}
+                    dataBeatoraja={calBeatorajaData?.data}
+                    dataBmz={userHasBmzData ? calBmzData?.data : undefined}
                     courseData={calCourseData ?? []}
                     ratingUpdatesData={calendarRatingUpdatesData}
                     ratingUpdatesPending={calendarRatingUpdatesPending}

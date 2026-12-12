@@ -51,7 +51,7 @@ test("calendar and recent activity filter first-sync dates by selected client be
     assert.match(src, /visibleFirstSyncDates\(clientType, allFirstSyncDates\)/);
     assert.doesNotMatch(src, /firstSyncDates\?\.lr2 === (dateStr|d\.date|day\.date) \|\|/);
   }
-  assert.match(read("components/dashboard/UserDashboardContent.tsx"), /firstSyncDates=\{firstSyncDates\}\s+clientType=\{clientType\}\s+dataLr2/);
+  assert.match(read("components/dashboard/UserDashboardContent.tsx"), /firstSyncDates=\{firstSyncDates\}\s+clientType=\{activityClientType\}\s+dataLr2/);
 });
 
 test("BMZ group label is rule-specific in every language", () => {
@@ -113,4 +113,13 @@ test("env sorts use envSortIndex", () => {
     assert.match(src, /envSortIndex/, file);
     assert.doesNotMatch(src, /compareEnvLabels/, file);
   }
+});
+
+test("activity summary and calendar ignore the dashboard client filter", () => {
+  const dashboard = read("components/dashboard/UserDashboardContent.tsx");
+  assert.match(dashboard, /const activityClientType: ClientTypeFilter = "all";/);
+  assert.match(dashboard, /useActivityHeatmap\(calYear, activityClientType,/);
+  assert.match(dashboard, /dataLr2=\{calLr2Data\?\.data\}/);
+  // Clear distribution still follows the selected client.
+  assert.match(dashboard, /clientType=\{clientType !== "all" \? clientType : undefined\}/);
 });
