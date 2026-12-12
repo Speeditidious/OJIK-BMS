@@ -1,3 +1,5 @@
+import type { TFunction } from "i18next";
+
 /** Range preset identifiers. */
 export type RangePreset = "week" | "month" | "3month" | "year" | "custom";
 
@@ -33,9 +35,8 @@ export const PRESET_LABEL_KEYS: Record<RangePreset, string> = {
   custom: "format.dateRange.presets.custom",
 };
 
-export type Translate = (key: string, options?: Record<string, unknown>) => string;
 
-export function getPresetLabel(preset: RangePreset, t?: Translate): string {
+export function getPresetLabel(preset: RangePreset, t?: TFunction): string {
   return t ? t(PRESET_LABEL_KEYS[preset]) : PRESET_LABELS[preset];
 }
 

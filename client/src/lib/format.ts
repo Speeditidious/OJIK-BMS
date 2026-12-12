@@ -1,8 +1,8 @@
-type TFn = (key: string, opts?: Record<string, unknown>) => string;
+import type { TFunction } from "i18next";
 
 export function formatRelativeTime(
   iso: string | null | undefined,
-  t: TFn,
+  t: TFunction,
   now: Date = new Date(),
 ): string {
   if (!iso) return t("client.format.none");
@@ -42,7 +42,7 @@ export function formatNumber(value: number): string {
   return value.toLocaleString();
 }
 
-export function formatLocalizedDateTime(iso: string | null | undefined, t: TFn): string {
+export function formatLocalizedDateTime(iso: string | null | undefined, t: TFunction): string {
   if (!iso) return t("client.format.absent");
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;

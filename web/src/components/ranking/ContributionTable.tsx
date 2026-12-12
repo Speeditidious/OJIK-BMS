@@ -2,6 +2,7 @@
 
 import type { ReactNode } from "react";
 import { useEffect, useMemo, useRef, useState, useCallback } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Calculator } from "lucide-react";
@@ -183,7 +184,7 @@ function sectionDisplayRank(entry: RankingContributionEntry, section: SectionKey
 
 function sectionMeta(
   section: SectionKey,
-  t: (key: string, opts?: Record<string, unknown>) => string,
+  t: TFunction,
   topN?: number,
 ): { label: string; badgeClass: string; helperText?: string } {
   if (section === "kept") {

@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { AvatarImage } from "@/components/common/AvatarImage";
 import { resolveAvatarUrl } from "@/lib/avatar";
@@ -635,7 +636,7 @@ async function captureSheetImages(
   source: HTMLElement,
   options: DayStatSheetExportOptions,
   filename: string,
-  t: (key: string, options?: Record<string, unknown>) => string,
+  t: TFunction,
 ): Promise<DayStatSheetPreviewImage[]> {
   if (options.mode === "single") {
     const { dataUrl } = await captureNodeToPng(source);
@@ -652,7 +653,7 @@ async function captureSheetImages(
 async function captureSectionImages(
   source: HTMLElement,
   filename: string,
-  t: (key: string, options?: Record<string, unknown>) => string,
+  t: TFunction,
 ): Promise<DayStatSheetPreviewImage[]> {
   const sectionIds = Array.from(source.querySelectorAll<HTMLElement>("[data-day-sheet-section]"))
     .map((section) => section.dataset.daySheetSection)
@@ -687,7 +688,7 @@ async function captureHeightImages(
   source: HTMLElement,
   options: DayStatSheetExportOptions,
   filename: string,
-  t: (key: string, options?: Record<string, unknown>) => string,
+  t: TFunction,
 ): Promise<DayStatSheetPreviewImage[]> {
   const parentRect = source.getBoundingClientRect();
   const splitBlockElements = source.querySelectorAll<HTMLElement>("[data-day-sheet-split-block]");

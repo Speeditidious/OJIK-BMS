@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -61,7 +62,7 @@ function getDotItems(
   newPlays: number,
   plays: number,
   ratingUpdates: number,
-  t: (key: string, opts?: Record<string, unknown>) => string,
+  t: TFunction,
   firstSyncDates?: FirstSyncDates,
   lr2?: ClientDayCounts,
   beatoraja?: ClientDayCounts,

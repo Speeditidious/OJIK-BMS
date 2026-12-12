@@ -1,4 +1,4 @@
-export type Translate = (key: string, options?: Record<string, unknown>) => string;
+import type { TFunction } from "i18next";
 
 const fallbackTranslations: Record<string, string> = {
   "format.timeAgo.none": "--",
@@ -34,14 +34,14 @@ function fallbackT(key: string, options: Record<string, unknown> = {}): string {
   return template.replace(/\{\{(\w+)\}\}/g, (_, name: string) => String(options[name] ?? ""));
 }
 
-function translate(t: Translate | undefined, key: string, options?: Record<string, unknown>): string {
-  return (t ?? fallbackT)(key, options);
+function translate(t: TFunction | undefined, key: string, options: Record<string, unknown> = {}): string {
+  return t ? t(key, options) : fallbackT(key, options);
 }
 
 export function formatRelativeDate(
   isoString: string | null | undefined,
   fallback = "--",
-  t?: Translate,
+  t?: TFunction,
 ): string {
   if (!isoString) return fallback;
   const now = new Date();
@@ -64,7 +64,7 @@ export function formatRelativeDate(
   return translate(t, years === 1 ? "format.timeAgo.year" : "format.timeAgo.years", { count: years });
 }
 
-export function timeAgo(isoString: string | null | undefined, t?: Translate): string {
+export function timeAgo(isoString: string | null | undefined, t?: TFunction): string {
   if (!isoString) return translate(t, "format.timeAgo.none");
   const diff = Date.now() - new Date(isoString).getTime();
   const seconds = Math.floor(diff / 1000);
@@ -80,7 +80,7 @@ export function timeAgo(isoString: string | null | undefined, t?: Translate): st
   return translate(t, days === 1 ? "format.timeAgo.day" : "format.timeAgo.days", { count: days });
 }
 
-export function formatJoinDate(isoString: string, t?: Translate): string {
+export function formatJoinDate(isoString: string, t?: TFunction): string {
   const date = new Date(isoString);
   return translate(t, "format.date.join", {
     year: date.getFullYear(),
@@ -89,7 +89,7 @@ export function formatJoinDate(isoString: string, t?: Translate): string {
   });
 }
 
-export function formatDuration(seconds: number, t?: Translate): string {
+export function formatDuration(seconds: number, t?: TFunction): string {
   if (seconds <= 0) return translate(t, "format.duration.zeroHours");
   const hours = Math.floor(seconds / 3600);
   const minutes = Math.floor((seconds % 3600) / 60);

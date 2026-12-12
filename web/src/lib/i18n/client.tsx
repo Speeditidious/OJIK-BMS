@@ -35,6 +35,7 @@ function ensureI18nInitialized(language: LanguageCode) {
     resources,
     lng: language,
     fallbackLng: DEFAULT_LANGUAGE,
+    returnEmptyString: true,
     interpolation: {
       escapeValue: false,
     },
